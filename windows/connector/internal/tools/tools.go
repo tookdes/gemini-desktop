@@ -11,7 +11,6 @@ import (
 	"log"
 	"os"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"sort"
 	"strings"
@@ -137,7 +136,7 @@ func (d *Dispatcher) dispatch(ctx context.Context, execCtx ExecContext, toolName
 	case "FindByName":
 		return d.handleFindByName(execCtx, args)
 	case "GrepSearch":
-		return d.handleGrepSearch(execCtx, args)
+		return d.handleGrepSearch(ctx, execCtx, args)
 	case "RunCommand":
 		return d.handleRunCommand(ctx, execCtx, args)
 	case "CommandStatus":
@@ -1001,149 +1000,6 @@ func (d *Dispatcher) handleFindByName(execCtx ExecContext, args map[string]any) 
 	return ToolResult{Data: res}
 }
 
-func (d *Dispatcher) handleGrepSearch(execCtx ExecContext, args map[string]any) ToolResult {
-	rawPath, ok := ArgString(args, "SearchPath", "search_path")
-	if !ok || strings.TrimSpace(rawPath) == "" {
-		return SoftError("Missing required parameter: SearchPath")
-	}
-	query, ok := ArgString(args, "Query", "query")
-	if !ok || query == "" {
-		return SoftError("Missing required parameter: Query")
-	}
-	caseInsensitive, _ := ArgBool(args, "CaseInsensitive", "case_insensitive")
-	isRegex, _ := ArgBool(args, "IsRegex", "is_regex")
-
-	root, err := d.authorizeReadOnly(execCtx, rawPath)
-	if err != nil {
-		return SoftError("%v", err)
-	}
-	info, err := os.Stat(root)
-	if err != nil {
-		return SoftError("Failed to read %s: %v", root, err)
-	}
-
-	var re *regexp.Regexp
-	if isRegex {
-		pat := query
-		if caseInsensitive {
-			pat = "(?i)" + pat
-		}
-		re, err = regexp.Compile(pat)
-		if err != nil {
-			return SoftError("Invalid regular expression: %v", err)
-		}
-	}
-	lowerQuery := strings.ToLower(query)
-
-	var results []map[string]any
-	var unreadable []string
-	var skippedLarge []string
-	truncated := false
-	searchFile := func(fp string) error {
-		linfo, lerr := os.Lstat(fp)
-		if lerr != nil {
-			unreadable = append(unreadable, fp)
-			return nil
-		}
-		if linfo.Mode()&os.ModeSymlink != 0 && !d.isAuthorizedSymlinkTargetReadOnly(execCtx, fp) {
-			unreadable = append(unreadable, fp)
-			return nil
-		}
-		st, err := os.Stat(fp)
-		if err != nil {
-			unreadable = append(unreadable, fp)
-			return nil
-		}
-		if !st.Mode().IsRegular() {
-			return nil
-		}
-		if st.Size() > maxGrepFileBytes {
-			skippedLarge = append(skippedLarge, fp)
-			return nil
-		}
-		data, err := os.ReadFile(fp)
-		if err != nil {
-			unreadable = append(unreadable, fp)
-			return nil
-		}
-		if decoded, isUTF16 := decodeUTF16(data); isUTF16 {
-			data = decoded
-		}
-		if isBinaryData(data) {
-			return nil
-		}
-		lines := strings.Split(strings.ReplaceAll(string(data), "\r\n", "\n"), "\n")
-		for idx, line := range lines {
-			var hit bool
-			if re != nil {
-				hit = re.MatchString(line)
-			} else if caseInsensitive {
-				hit = strings.Contains(strings.ToLower(line), lowerQuery)
-			} else {
-				hit = strings.Contains(line, query)
-			}
-			if hit {
-				results = append(results, map[string]any{
-					"path":         fp,
-					"line_number":  idx + 1,
-					"line_content": line,
-				})
-				if len(results) >= maxGrepMatches {
-					truncated = true
-					return fs.SkipAll
-				}
-			}
-		}
-		return nil
-	}
-
-	if !info.IsDir() {
-		_ = searchFile(root)
-	} else {
-		_ = filepath.WalkDir(root, func(p string, entry fs.DirEntry, walkErr error) error {
-			if walkErr != nil {
-				unreadable = append(unreadable, p)
-				return nil
-			}
-			if entry.Type()&fs.ModeSymlink != 0 && !d.isAuthorizedSymlinkTargetReadOnly(execCtx, p) {
-				unreadable = append(unreadable, p)
-				return nil
-			}
-			if entry.IsDir() {
-				if entry.Name() == ".git" || entry.Name() == "node_modules" {
-					return filepath.SkipDir
-				}
-				return nil
-			}
-			return searchFile(p)
-		})
-	}
-
-	out := map[string]any{
-		"results":     results,
-		"match_count": len(results),
-		"query":       query,
-	}
-	if results == nil {
-		out["results"] = []map[string]any{}
-	}
-	var notes []string
-	if truncated {
-		notes = append(notes, fmt.Sprintf("Results truncated at %d matches.", maxGrepMatches))
-	}
-	if len(unreadable) > 0 {
-		out["unreadable"] = unreadable
-		notes = append(notes, fmt.Sprintf("Skipped %d unreadable or unconnected path(s).", len(unreadable)))
-	}
-	if len(skippedLarge) > 0 {
-		out["skipped_large_files"] = skippedLarge
-		notes = append(notes, fmt.Sprintf("Skipped %d file(s) exceeding %d bytes.", len(skippedLarge), maxGrepFileBytes))
-	}
-	if len(notes) > 0 {
-		out["note"] = strings.Join(notes, " ")
-	}
-	return ToolResult{Data: out}
-}
 
 func (d *Dispatcher) handleRunCommand(ctx context.Context, execCtx ExecContext, args map[string]any) ToolResult {
 	if !d.EnableRemoteCommand {
