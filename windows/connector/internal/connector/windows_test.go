@@ -1,0 +1,184 @@
+// SPDX-License-Identifier: MIT
+package connector
+
+import (
+	"net"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"testing"
+	"time"
+
+	"gemini-connector/internal/proto"
+)
+
+func TestWindowsReportedCapabilities(t *testing.T) {
+	caps := BuildCapabilities(windowsNetworkPolicy(), false, false, false, windowsPythonAvailable(), false, false)
+	set := make(map[int32]bool, len(caps))
+	for _, c := range caps {
+		set[c] = true
+	}
+
+	// Registration must match the Linux connector for the same host.
+	wantPresent := []int32{
+		proto.CapabilityCoreA, proto.CapabilityCoreB, proto.CapabilityCoreC,
+		proto.CapabilityCoreD, proto.CapabilityCoreE, proto.CapabilityCoreF,
+		proto.CapabilityCoreG,
+	}
+	for _, c := range wantPresent {
+		if !set[c] {
+			t.Errorf("expected capability %d to be advertised", c)
+		}
+	}
+	if got := windowsNetworkPolicy(); got != proto.NetworkAccessAsk {
+		t.Errorf("network policy = %v, want ask (Linux default)", got)
+	}
+	if set[proto.CapabilityNetworkNever] {
+		t.Errorf("capability NetworkNever (%d) must not be advertised", proto.CapabilityNetworkNever)
+	}
+	if want, got := windowsPythonAvailable(), set[proto.CapabilityPythonTool]; want != got {
+		t.Errorf("python capability advertised = %v, want %v", got, want)
+	}
+
+	// Subsystems that are off under the default policy stay off.
+	mustNotPresent := map[string]int32{
+		"full_fs":         proto.CapabilityFullFSAccess,
+		"browser":         proto.CapabilityBrowserTools,
+		"browser_script":  proto.CapabilityBrowserScriptTools,
+		"network_perchat": proto.CapabilityNetworkPerChat,
+		"vm_coexistence":  proto.CapabilityVMCoexistence,
+	}
+	for name, c := range mustNotPresent {
+		if set[c] {
+			t.Errorf("capability %s (%d) must not be advertised by the default policy", name, c)
+		}
+	}
+
+	req := BuildRegisterDeviceRequest("device", "name", nil, false, true, windowsNetworkPolicy(), caps, time.Now())
+	if req.DesktopDeviceInfo.EnableRemoteCommand != true {
+		t.Errorf("EnableRemoteCommand = false, want true (Linux connector registration)")
+	}
+	if req.DesktopDeviceInfo.Consent.NetworkAccessPolicy != proto.NetworkAccessAsk {
+		t.Errorf("registered network policy = %v, want ask", req.DesktopDeviceInfo.Consent.NetworkAccessPolicy)
+	}
+}
+
+func TestWindowsPythonAvailabilityIsProbed(t *testing.T) {
+	got := windowsPythonAvailable()
+	ran := false
+	for _, bin := range []string{"python", "python3"} {
+		if path, err := exec.LookPath(bin); err == nil && exec.Command(path, "--version").Run() == nil {
+			ran = true
+		}
+	}
+	if got != ran {
+		t.Fatalf("windowsPythonAvailable() = %v, but a real interpreter runs = %v", got, ran)
+	}
+}
+
+func TestWindowsLoadOrCreateDeviceIDPersists(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "device_id")
+
+	id1, err := windowsLoadOrCreateDeviceID(path)
+	if err != nil {
+		t.Fatalf("first loadOrCreate: %v", err)
+	}
+	if id1 == "" {
+		t.Fatal("device id is empty")
+	}
+	uuidRe := regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
+	if !uuidRe.MatchString(id1) {
+		t.Fatalf("device id %q is not a v4 UUID", id1)
+	}
+
+	id2, err := windowsLoadOrCreateDeviceID(path)
+	if err != nil {
+		t.Fatalf("second loadOrCreate: %v", err)
+	}
+	if id1 != id2 {
+		t.Fatalf("device id changed between reads: %q != %q", id1, id2)
+	}
+}
+
+func TestWindowsSandboxAvailable(t *testing.T) {
+	// The restricted file-access mode is always available; must agree with
+	// tools.FolderStore.ListFolders so the shell does not show it unavailable.
+	if !windowsSandboxAvailable() {
+		t.Fatal("windowsSandboxAvailable must be true for the restricted file edition")
+	}
+}
+
+func TestWindowsIsSleepOrStallEnvChange(t *testing.T) {
+	cases := map[string]bool{
+		"clock_skew(15s)":       true,
+		"tick_stall(2s)":        true,
+		"clock_skew+tick_stall": true,
+		"network_change":        false,
+		"":                      false,
+	}
+	for reason, want := range cases {
+		if got := windowsIsSleepOrStallEnvChange(reason); got != want {
+			t.Errorf("windowsIsSleepOrStallEnvChange(%q) = %v, want %v", reason, got, want)
+		}
+	}
+}
+
+func TestWindowsDetectSleepWake(t *testing.T) {
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	const interval = 5 * time.Second
+	const threshold = 15 * time.Second
+
+	// Normal tick: wall and mono advance together -> no sleep.
+	if slept, _ := windowsDetectSleepWake(base, base.Add(interval), 0, interval, interval, threshold); slept {
+		t.Fatal("normal tick incorrectly detected as sleep")
+	}
+
+	// Wall jumped 60s while mono advanced 5s -> clock skew.
+	slept, reason := windowsDetectSleepWake(base, base.Add(55*time.Second), 0, interval, interval, threshold)
+	if !slept {
+		t.Fatal("clock skew not detected")
+	}
+	if reason == "" {
+		t.Fatal("clock skew reason is empty")
+	}
+
+	// Mono stalled beyond interval+threshold -> tick stall.
+	if slept, _ := windowsDetectSleepWake(base, base.Add(interval), 0, interval+threshold+time.Second, interval, threshold); !slept {
+		t.Fatal("tick stall not detected")
+	}
+}
+
+func TestWindowsNetworkFingerprint(t *testing.T) {
+	ifaces := []windowsNetInterface{
+		{Name: "Loopback", Flags: net.FlagUp | net.FlagLoopback, Addrs: []string{"127.0.0.1/8"}},
+		{Name: "Down0", Flags: 0, Addrs: []string{"10.0.0.5/24"}},
+		{Name: "vEthernet (WSL)", Flags: net.FlagUp, Addrs: []string{"172.20.0.1/20"}},
+		{Name: "Ethernet", Flags: net.FlagUp, Addrs: []string{"192.168.1.10/24", "fe80::1/64"}},
+		{Name: "WiFi", Flags: net.FlagUp, Addrs: []string{"10.0.0.20/24", "192.168.1.10/24"}},
+	}
+
+	fp1 := windowsNetworkFingerprint(ifaces)
+	// Order of input must not matter.
+	reversed := make([]windowsNetInterface, len(ifaces))
+	for i := range ifaces {
+		reversed[len(ifaces)-1-i] = ifaces[i]
+	}
+	fp2 := windowsNetworkFingerprint(reversed)
+	if fp1 != fp2 {
+		t.Fatalf("fingerprint not deterministic: %q != %q", fp1, fp2)
+	}
+
+	// Virtual/loopback/down interfaces must be ignored.
+	for _, banned := range []string{"vEthernet", "Loopback", "Down0", "172.20"} {
+		if strings.Contains(fp1, banned) {
+			t.Fatalf("fingerprint should ignore %q: %q", banned, fp1)
+		}
+	}
+	// Real interfaces must be present.
+	for _, want := range []string{"Ethernet", "WiFi", "192.168.1.10", "10.0.0.20"} {
+		if !strings.Contains(fp1, want) {
+			t.Fatalf("fingerprint missing %q: %q", want, fp1)
+		}
+	}
+}

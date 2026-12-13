@@ -1,10 +1,15 @@
-# Gemini Desktop for Linux
+# Gemini Desktop (Linux & Windows Enhanced)
 
 [中文](README.md) | English
 
-Unofficial Linux port of the official Google Gemini desktop app for `x86_64`. Built on top of Windows Teamfood `1.25.4`, it runs the official application resources via Electron while using a Rust native module and a Go connector for Linux desktop integration and local Tasks.
+Forked from [`xxnuo/gemini-desktop-linux`](https://github.com/xxnuo/gemini-desktop-linux). Keeps the full Linux `x86_64` port intact while adding a **Windows x64 Portable Enhanced build ([`windows/`](windows/))** that shares the same Go local Tasks protocol and userscript engine.
 
-## Installation
+## Windows x64 Portable Enhanced
+
+- **Highlights**: Supports both Prod `1.27.4` and Teamfood `1.27.2` baselines, bundled Windows local Tasks connector (`EnhancedTasks.exe` with file tools, multimodal attachments, Job Object command/Python execution, local & Antigravity MCP, CDP browser tools, Google Drive tools, and Windows path security guards), userscript management (including [`userscripts/hide-suggestions.js`](userscripts/hide-suggestions.js) and [`userscripts/perf-long-chat.js`](userscripts/perf-long-chat.js)), and generation-aware throttling & performance optimizations.
+- **Quick Build**: Run `python -B windows/build.py --teamfood` (or `python -B windows/build.py`) from the repository root on Windows; output is placed in `dist/GeminiEnhanced/`. See [`windows/README.md`](windows/README.md) for full usage, security boundaries, and test commands.
+
+## Linux Installation (Upstream)
 
 Arch Linux users can install from the AUR (the prebuilt `-bin` package from CI is recommended, as it does not require fetching the upstream bundle or compiling locally):
 

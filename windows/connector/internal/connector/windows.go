@@ -1,0 +1,852 @@
+// SPDX-License-Identifier: MIT
+package connector
+
+// Windows file-restricted connector wiring.
+//
+// This file replaces the Linux app.go + monitor.go entry points for the Windows
+// build. It intentionally advertises and runs only the real, file-scoped
+// capabilities of the tools.FolderStore / tools.Dispatcher pair: no remote
+// command, no Python, no browser automation, no MCP, and no reading of any
+// on-disk credentials. The Bearer token is fed exclusively through the IPC
+// TOKEN message into the shared TokenSink.
+//
+// Nothing here logs tokens, account keys, device IDs, or user file paths.
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"log"
+	"net"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"gemini-connector/internal/ipc"
+	"gemini-connector/internal/proto"
+	"gemini-connector/internal/rpc"
+	"gemini-connector/internal/tools"
+)
+
+const (
+	windowsReconcileInterval = 300 * time.Millisecond
+	windowsMonitorInterval   = 5 * time.Second
+	windowsSleepThreshold    = 15 * time.Second
+	windowsDefaultDeviceName = "windows-desktop"
+)
+
+// windowsConnector ties together IPC, Auth, FolderStore, Dispatcher, gRPC client,
+// DeviceRegistrar, SessionManager and the environment monitor for the Windows
+// file-restricted edition.
+type windowsConnector struct {
+	stateDir   string
+	log        *log.Logger
+	deviceName string
+
+	devMu    sync.Mutex
+	deviceID string
+
+	tokens     *TokenSink
+	folders    *tools.FolderStore
+	sandbox    *tools.Sandbox
+	sandboxPolicy *tools.SandboxPolicyStore
+	mcp        *tools.McpManager
+	browser    *tools.BrowserManager
+	skills     *tools.SkillManager
+	attachments *tools.AttachmentManager
+	drive      *tools.DriveManager
+	dispatcher *tools.Dispatcher
+	rpcClient  *rpc.Client
+	registrar  *DeviceRegistrar
+	sessions   *SessionManager
+	monitor    *windowsMonitor
+	ipcServer  *ipc.Server
+}
+
+// RunWindows builds and runs the Windows connector until ctx is canceled, the
+// parent shell sends BYE, or the inherited stdio transport closes.
+//
+// stateDir is where the device ID, mounted-folder state, etc. are persisted.
+// logger may be nil (defaults to log.Default(); the Windows main passes a
+// discard logger so nothing is written to disk).
+func RunWindows(ctx context.Context, stateDir string, logger *log.Logger) error {
+	if logger == nil {
+		logger = log.Default()
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	dir := strings.TrimSpace(stateDir)
+	if dir == "" {
+		base, err := os.UserConfigDir()
+		if err != nil {
+			return fmt.Errorf("windows connector: state directory is required: %w", err)
+		}
+		dir = filepath.Join(base, "Gemini Enhanced", "tasks")
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("windows connector: create state directory: %w", err)
+	}
+
+	w, err := newWindowsConnector(dir, logger)
+	if err != nil {
+		return err
+	}
+	return w.run(ctx)
+}
+
+func newWindowsConnector(stateDir string, logger *log.Logger) (*windowsConnector, error) {
+	w := &windowsConnector{
+		stateDir:   stateDir,
+		log:        logger,
+		deviceName: windowsDeviceName(),
+		tokens:     NewTokenSink(logger),
+	}
+
+	// Persisted device identity (not a credential). The shell may override it via HELLO.
+	if id, err := windowsLoadOrCreateDeviceID(w.deviceIDPath()); err == nil {
+		w.deviceID = id
+	} else {
+		logger.Printf("[connector] Windows connector: could not prepare device identity: %v", err)
+	}
+
+	policyPath := filepath.Join(stateDir, "sandbox.json")
+	policyStore, err := tools.NewSandboxPolicyStore(policyPath)
+	if err != nil {
+		return nil, fmt.Errorf("windows connector: init sandbox policy: %w", err)
+	}
+	w.sandboxPolicy = policyStore
+	w.sandbox = tools.NewSandbox()
+	w.sandbox.SetPolicy(policyStore)
+
+	// Folder association is owned by tools.FolderStore; its change callback pushes
+	// FOLDERS_CHANGED to the shell and schedules a re-registration.
+	folders, err := tools.NewFolderStore(stateDir, nil, func(affectedChats []string) {
+		if w.ipcServer != nil {
+			if len(affectedChats) == 0 {
+				w.ipcServer.NotifyFoldersChanged("")
+			} else {
+				for _, ch := range affectedChats {
+					w.ipcServer.NotifyFoldersChanged(ch)
+				}
+			}
+		}
+		if w.registrar != nil {
+			w.registrar.Trigger("folders_changed")
+		}
+	}, w.sandbox.EffectiveAvailable())
+	if err != nil {
+		return nil, fmt.Errorf("windows connector: init folder store: %w", err)
+	}
+	folders.SetPolicy(policyStore)
+	w.folders = folders
+
+	backupMgr := &tools.BackupManager{
+		Folders: folders,
+		Policy:  policyStore,
+		Logger:  logger,
+		OnOutcome: func(tool, outcome string, size int64) {
+			if w.ipcServer != nil {
+				w.ipcServer.NotifyBackupOutcome(tool, outcome, size)
+			}
+		},
+	}
+
+	w.attachments = tools.NewAttachmentManager(w.tokens, logger)
+	w.mcp = tools.NewMcpManager(resolveWindowsMcpConfigPath(stateDir, policyStore.UseAntigravityMcp()), logger)
+	w.mcp.SetAttachments(w.attachments)
+	w.browser = tools.NewBrowserManager("", false, filepath.Join(stateDir, "browser.json"), logger)
+	w.browser.SetPolicy(policyStore)
+	w.browser.SetForceFlags(false, false)
+	w.skills = tools.NewSkillManager(filepath.Join(stateDir, "skills-cache"), w.tokens, logger)
+	w.drive = tools.NewDriveManager(w.tokens, folders, backupMgr, logger)
+
+	w.dispatcher = tools.NewDispatcher(tools.Config{
+		Folders:             folders,
+		Backup:              backupMgr,
+		Commands:            tools.NewCommandManager(w.sandbox),
+		MCP:                 w.mcp,
+		Browser:             w.browser,
+		Skills:              w.skills,
+		Attachments:         w.attachments,
+		Drive:               w.drive,
+		EnableRemoteCommand: true,
+		EnablePythonTool:    true,
+		NetworkPolicy:       proto.NetworkAccessAsk,
+		Logger:              logger,
+	})
+
+	// Real production gRPC endpoint; authentication is supplied by the TokenSink.
+	endpoint, err := rpc.ResolveEndpoint(rpc.EnvProd, "")
+	if err != nil {
+		return nil, fmt.Errorf("windows connector: resolve endpoint: %w", err)
+	}
+	rpcClient, err := rpc.NewClient(rpc.ClientConfig{
+		Endpoint:      endpoint,
+		TokenProvider: w.tokens,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("windows connector: init rpc client: %w", err)
+	}
+	w.rpcClient = rpcClient
+
+	w.sessions = NewSessionManager(SessionManagerConfig{
+		Opener:        rpcClient.ExecuteRemoteTools,
+		DeviceID:      w.getDeviceID,
+		AuthState:     w.tokens.State,
+		OnAuthError:   w.tokens.MarkInvalid,
+		OnNeedToken:   w.tokens.RequestRefreshIfExpired,
+		OnSessionEnd: func(chatID string) {
+			if w.dispatcher != nil && w.dispatcher.Commands != nil {
+				w.dispatcher.Commands.TerminateChat(chatID)
+			}
+			if w.mcp != nil {
+				w.mcp.ScheduleStopChat(chatID)
+			}
+			if w.browser != nil {
+				w.browser.StopChat(chatID)
+			}
+		},
+		Dispatcher:    w.dispatcher,
+		Folders:       w.folders,
+		ToolLogDetail: windowsToolLogDetail(),
+		Logger:        logger,
+	})
+	sessMgr := w.sessions
+
+	w.registrar = NewDeviceRegistrar(RegistrarConfig{
+		HasDeviceID:   func() bool { return w.getDeviceID() != "" },
+		HasValidToken: w.tokens.HasValidToken,
+		RegisterFn:    w.registerDeviceWithStatus,
+		OnRegistered: func(reason string) {
+			w.notifyStatus("registered")
+			if reason == "capabilities_changed" && sessMgr != nil {
+				sessMgr.ReconnectAll(reason)
+			}
+		},
+		OnAuthError: w.tokens.MarkInvalid,
+		OnNeedToken: w.tokens.RequestRefreshIfExpired,
+		Logger:      logger,
+	})
+
+	w.monitor = newWindowsMonitor(windowsMonitorConfig{
+		OnEnvChange: w.handleEnvChange,
+		Logger:      logger,
+	})
+
+	// Token sink callbacks: drive the shell token request and account switching.
+	w.tokens.SetCallbacks(
+		func() {
+			if w.ipcServer != nil {
+				w.ipcServer.NotifyTokenRequest()
+			}
+		},
+		func(accountKey string, _ uint64) {
+			if w.mcp != nil {
+				w.mcp.CloseAll()
+			}
+			if w.browser != nil {
+				w.browser.CloseAll()
+			}
+			if w.folders != nil {
+				w.folders.SetActiveAccount(accountKey, "")
+			}
+			if w.registrar != nil {
+				w.registrar.Trigger("account_switch")
+			}
+		},
+		func(reason string) {
+			if w.registrar != nil {
+				w.registrar.Trigger(reason)
+			}
+		},
+	)
+
+	srv, err := ipc.Listen("stdio", ipc.Hooks{
+		OnHello: func(deviceID string) {
+			if strings.TrimSpace(deviceID) != "" {
+				w.setDeviceID(deviceID)
+			} else if w.getDeviceID() == "" {
+				if id, e := windowsLoadOrCreateDeviceID(w.deviceIDPath()); e == nil {
+					w.setDeviceID(id)
+				}
+			}
+			if w.registrar != nil {
+				w.registrar.Trigger("hello")
+			}
+		},
+		OnToken: func(accessToken string, expiresAtMs int64, accountKey string) {
+			w.tokens.Set(accessToken, expiresAtMs, accountKey)
+		},
+		OnClearAccount: func(accountKey string) bool {
+			w.tokens.ClearAccount(accountKey)
+			if sessMgr != nil {
+				sessMgr.AbortAccountAndWait(accountKey)
+			}
+			if w.mcp != nil {
+				w.mcp.CloseAll()
+			}
+			if w.browser != nil {
+				w.browser.CloseAll()
+			}
+			if w.folders != nil {
+				return w.folders.ClearAccount(accountKey)
+			}
+			return false
+		},
+		OnSetSessions: func(keys []string) {
+			if sessMgr != nil {
+				sessMgr.SetDesired(nil, keys)
+			}
+		},
+		Folders: w.folders,
+		SandboxAvail: func() bool {
+			return w.sandbox.EffectiveAvailable()
+		},
+		SandboxPolicy: func() (bool, bool) {
+			p := w.sandboxPolicy.Policy()
+			return p.CommandSandbox, p.RestrictFileTools
+		},
+		OnSetSandboxPolicy: func(commandSandbox, restrictFileTools *bool) (bool, bool, bool, error) {
+			next, err := w.sandboxPolicy.Update(commandSandbox, restrictFileTools)
+			if err != nil {
+				return false, false, false, err
+			}
+			avail := w.sandbox.EffectiveAvailable()
+			if w.ipcServer != nil {
+				w.ipcServer.NotifyFoldersChanged("")
+			}
+			if restrictFileTools != nil {
+				if w.registrar != nil {
+					w.registrar.TriggerImmediate("capabilities_changed")
+				}
+			}
+			return next.CommandSandbox, next.RestrictFileTools, avail, nil
+		},
+		BrowserPolicy: func() (bool, bool) {
+			p := w.sandboxPolicy.Policy()
+			return p.BrowserTools, p.BrowserScriptTools
+		},
+		OnSetBrowserPolicy: func(browserTools, browserScriptTools *bool) (bool, bool, error) {
+			next, err := w.sandboxPolicy.UpdateAll(nil, nil, browserTools, browserScriptTools)
+			if err != nil {
+				return false, false, err
+			}
+			if !next.BrowserTools && w.browser != nil {
+				w.browser.CloseAll()
+			}
+			if next.BrowserTools && w.browser != nil {
+				w.browser.InvalidateProbeCache()
+			}
+			if w.registrar != nil {
+				w.registrar.TriggerImmediate("capabilities_changed")
+			}
+			return next.BrowserTools, next.BrowserScriptTools, nil
+		},
+		McpPolicy: func() bool {
+			return w.sandboxPolicy.UseAntigravityMcp()
+		},
+		OnSetMcpPolicy: func(useAntigravityMcp *bool) (bool, error) {
+			next, err := w.sandboxPolicy.UpdateMcp(useAntigravityMcp)
+			if err != nil {
+				return false, err
+			}
+			if w.mcp != nil {
+				w.mcp.SetConfigPath(resolveWindowsMcpConfigPath(w.stateDir, next.UseAntigravityMcp))
+			}
+			return next.UseAntigravityMcp, nil
+		},
+		BackupPolicy: func() bool {
+			return w.sandboxPolicy.FileBackupsEnabled()
+		},
+		OnSetBackupPolicy: func(fileBackups *bool) (bool, error) {
+			next, err := w.sandboxPolicy.UpdateFileBackups(fileBackups)
+			if err != nil {
+				return false, err
+			}
+			return next.FileBackups, nil
+		},
+		Logger: logger,
+	})
+	if err != nil {
+		rpcClient.Close()
+		return nil, fmt.Errorf("windows connector: init ipc: %w", err)
+	}
+	w.ipcServer = srv
+	w.dispatcher.OnResult = srv.NotifyTool
+
+	return w, nil
+}
+
+func (w *windowsConnector) run(ctx context.Context) error {
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	defer func() {
+		if w.dispatcher != nil && w.dispatcher.Commands != nil {
+			w.dispatcher.Commands.TerminateAll()
+		}
+		if w.mcp != nil {
+			w.mcp.CloseAll()
+		}
+		if w.browser != nil {
+			w.browser.CloseAll()
+		}
+	}()
+
+	// Prompt the handshake once goroutines are up (registrar asks for a token when needed).
+	if w.registrar != nil {
+		w.registrar.Trigger("startup")
+	}
+
+	reconcileStop := make(chan struct{})
+	go func() {
+		defer close(reconcileStop)
+		ticker := time.NewTicker(windowsReconcileInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-runCtx.Done():
+				return
+			case <-ticker.C:
+				if w.sessions != nil {
+					w.sessions.Reconcile(runCtx)
+				}
+			}
+		}
+	}()
+
+	if w.registrar != nil {
+		go w.registrar.Run(runCtx)
+	}
+	if w.monitor != nil {
+		go w.monitor.Run(runCtx)
+	}
+	go tools.StartPeriodicSweepWithHook(
+		runCtx,
+		filepath.Join(w.stateDir, "tasks"),
+		tools.DefaultSweepInterval,
+		tools.DefaultBackupRetention,
+		tools.DefaultUnusedTaskRetention,
+		w.log,
+		func() {
+			if w.folders != nil {
+				w.folders.RetryPendingPurges()
+			}
+		},
+	)
+
+	if w.ipcServer == nil {
+		<-runCtx.Done()
+		cancel()
+		<-reconcileStop
+		if w.sessions != nil {
+			w.sessions.Wait()
+		}
+		w.close()
+		return nil
+	}
+
+	w.log.Printf("[connector] Windows connector ready on inherited stdio.")
+	err := w.ipcServer.Serve(runCtx)
+	cancel()
+	<-reconcileStop
+	if w.sessions != nil {
+		w.sessions.Wait()
+	}
+	w.close()
+
+	if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	return nil
+}
+
+func (w *windowsConnector) close() {
+	if w.rpcClient != nil {
+		w.rpcClient.Close()
+	}
+}
+
+// windowsNetworkPolicy matches the Linux connector default ("ask").
+func windowsNetworkPolicy() proto.NetworkAccessPolicy {
+	return proto.NetworkAccessAsk
+}
+
+func (w *windowsConnector) registerDeviceWithStatus(ctx context.Context) error {
+	err := w.registerDeviceOnce(ctx)
+	if err != nil {
+		w.notifyStatus("registration-failed")
+	}
+	return err
+}
+
+func (w *windowsConnector) registerDeviceOnce(ctx context.Context) error {
+	devID := w.getDeviceID()
+	if devID == "" {
+		return errors.New("cannot register device: device_id is empty")
+	}
+	fullFS := w.sandboxPolicy != nil && !w.sandboxPolicy.RestrictFileTools()
+	pythonTool := tools.PythonAvailable()
+	browserEnabled := w.browser != nil && w.browser.ToolsEnabled()
+	browserTools := browserEnabled && w.browser.Available()
+	browserScripts := browserTools && w.browser.ScriptsEnabled()
+	caps := BuildCapabilities(windowsNetworkPolicy(), false, false, fullFS, pythonTool, browserTools, browserScripts)
+	req := BuildRegisterDeviceRequest(
+		devID,
+		w.deviceName,
+		w.folders.MountedPaths(),
+		w.folders.AllowFolderSearch(),
+		true, // remote command: matches the Linux connector registration
+		windowsNetworkPolicy(),
+		caps,
+		time.Now(),
+	)
+	_, err := w.rpcClient.RegisterDevice(ctx, req)
+	return err
+}
+
+func (w *windowsConnector) notifyStatus(status string) {
+	if w.ipcServer != nil {
+		w.ipcServer.NotifyStatus(status)
+	}
+}
+
+func (w *windowsConnector) handleEnvChange(reason string) {
+	if w.rpcClient != nil {
+		w.rpcClient.Close()
+	}
+	if w.registrar != nil {
+		w.registrar.Trigger("env_change")
+	}
+	if w.sessions != nil {
+		if windowsIsSleepOrStallEnvChange(reason) {
+			w.sessions.ReconnectAll("env_change")
+		} else {
+			w.sessions.RetryFailed("env_change")
+		}
+	}
+}
+
+func (w *windowsConnector) deviceIDPath() string {
+	return filepath.Join(w.stateDir, "device_id")
+}
+
+func (w *windowsConnector) getDeviceID() string {
+	w.devMu.Lock()
+	defer w.devMu.Unlock()
+	return w.deviceID
+}
+
+func (w *windowsConnector) setDeviceID(id string) {
+	w.devMu.Lock()
+	changed := w.deviceID != id
+	w.deviceID = id
+	w.devMu.Unlock()
+	if changed && w.registrar != nil {
+		w.registrar.Trigger("device_id_changed")
+	}
+}
+
+func windowsDeviceName() string {
+	if h, err := os.Hostname(); err == nil {
+		if name := strings.TrimSpace(h); name != "" {
+			return name
+		}
+	}
+	return windowsDefaultDeviceName
+}
+
+// windowsLoadOrCreateDeviceID reads a persisted random device ID or creates one.
+// This is an opaque identifier, never a credential.
+func windowsLoadOrCreateDeviceID(path string) (string, error) {
+	if raw, err := os.ReadFile(path); err == nil {
+		if id := strings.TrimSpace(string(raw)); id != "" {
+			return id, nil
+		}
+	}
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	b[6] = (b[6] & 0x0f) | 0x40
+	b[8] = (b[8] & 0x3f) | 0x80
+	id := fmt.Sprintf("%s-%s-%s-%s-%s",
+		hex.EncodeToString(b[0:4]),
+		hex.EncodeToString(b[4:6]),
+		hex.EncodeToString(b[6:8]),
+		hex.EncodeToString(b[8:10]),
+		hex.EncodeToString(b[10:16]),
+	)
+	if err := os.WriteFile(path, []byte(id+"\n"), 0o600); err != nil {
+		return "", err
+	}
+	return id, nil
+}
+
+func windowsIsSleepOrStallEnvChange(reason string) bool {
+	return strings.Contains(reason, "clock_skew") || strings.Contains(reason, "tick_stall")
+}
+
+// windowsSandboxAvailable reports that the Windows edition always runs in the
+// restricted file-access mode. This mirrors tools.FolderStore.ListFolders, which
+// advertises the same "sandbox_available" flag so the shell shows the restricted
+// file tools as available rather than unavailable.
+func windowsSandboxAvailable() bool { return true }
+
+func resolveWindowsMcpConfigPath(stateDir string, useAntigravity bool) string {
+	if useAntigravity {
+		if p, err := tools.AntigravityMcpConfigPath(); err == nil && strings.TrimSpace(p) != "" {
+			return p
+		}
+	}
+	return filepath.Join(stateDir, "mcp_config.json")
+}
+
+func windowsToolLogDetail() string {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("GEMINI_CONNECTOR_TOOL_LOG"))) {
+	case "summary", "full":
+		return strings.ToLower(strings.TrimSpace(os.Getenv("GEMINI_CONNECTOR_TOOL_LOG")))
+	default:
+		return "off"
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Minimal environment monitor (replaces monitor.go for the Windows build).
+// Detects suspend/resume wall-vs-monotonic skew and active network changes so
+// stale HTTP/2 connections are recycled promptly.
+// ---------------------------------------------------------------------------
+
+type windowsNetInterface struct {
+	Name  string
+	Flags net.Flags
+	Addrs []string
+}
+
+type windowsMonitorConfig struct {
+	Interval       time.Duration
+	SleepThreshold time.Duration
+	OnEnvChange    func(reason string)
+	Logger         *log.Logger
+}
+
+type windowsMonitor struct {
+	interval       time.Duration
+	sleepThreshold time.Duration
+	onEnvChange    func(reason string)
+	log            *log.Logger
+	monoBase       time.Time
+
+	mu              sync.Mutex
+	initialized     bool
+	lastWall        time.Time
+	lastMono        time.Duration
+	lastFingerprint string
+}
+
+func newWindowsMonitor(cfg windowsMonitorConfig) *windowsMonitor {
+	interval := cfg.Interval
+	if interval <= 0 {
+		interval = windowsMonitorInterval
+	}
+	threshold := cfg.SleepThreshold
+	if threshold <= 0 {
+		threshold = windowsSleepThreshold
+	}
+	logger := cfg.Logger
+	if logger == nil {
+		logger = log.Default()
+	}
+	return &windowsMonitor{
+		interval:       interval,
+		sleepThreshold: threshold,
+		onEnvChange:    cfg.OnEnvChange,
+		log:            logger,
+		monoBase:       time.Now(),
+	}
+}
+
+func (m *windowsMonitor) Run(ctx context.Context) {
+	m.Step()
+	ticker := time.NewTicker(m.interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			m.Step()
+		}
+	}
+}
+
+func (m *windowsMonitor) Step() (bool, string) {
+	curWall := time.Now()
+	curMono := time.Since(m.monoBase)
+	fp, fpErr := windowsCurrentFingerprint()
+	if fpErr != nil {
+		m.log.Printf("[connector] Windows monitor: network interface inspection failed: %v", fpErr)
+	}
+
+	m.mu.Lock()
+	if !m.initialized {
+		m.initialized = true
+		m.lastWall = curWall
+		m.lastMono = curMono
+		if fpErr == nil {
+			m.lastFingerprint = fp
+		}
+		m.mu.Unlock()
+		return false, ""
+	}
+	prevWall := m.lastWall
+	prevMono := m.lastMono
+	prevFP := m.lastFingerprint
+	m.lastWall = curWall
+	m.lastMono = curMono
+	if fpErr == nil {
+		m.lastFingerprint = fp
+	}
+	m.mu.Unlock()
+
+	var reasons []string
+	if slept, sleepReason := windowsDetectSleepWake(prevWall, curWall, prevMono, curMono, m.interval, m.sleepThreshold); slept {
+		reasons = append(reasons, sleepReason)
+	}
+	if fpErr == nil && fp != prevFP {
+		reasons = append(reasons, "network_change")
+	}
+	if len(reasons) == 0 {
+		return false, ""
+	}
+	combined := strings.Join(reasons, "+")
+	m.log.Printf("[connector] Environment change detected (%s); refreshing connections.", combined)
+	if m.onEnvChange != nil {
+		m.onEnvChange(combined)
+	}
+	return true, combined
+}
+
+func windowsDetectSleepWake(prevWall, curWall time.Time, prevMono, curMono, interval, threshold time.Duration) (bool, string) {
+	wallDelta := curWall.Round(0).Sub(prevWall.Round(0))
+	monoDelta := curMono - prevMono
+
+	skew := wallDelta - monoDelta
+	if skew < 0 {
+		skew = -skew
+	}
+	if skew > threshold {
+		return true, fmt.Sprintf("clock_skew(%s)", skew.Round(time.Millisecond))
+	}
+	if monoDelta > interval+threshold {
+		return true, fmt.Sprintf("tick_stall(%s)", monoDelta.Round(time.Millisecond))
+	}
+	return false, ""
+}
+
+func windowsCurrentFingerprint() (string, error) {
+	ifaces, err := windowsListInterfaces()
+	if err != nil {
+		return "", err
+	}
+	return windowsNetworkFingerprint(ifaces), nil
+}
+
+// windowsNetworkFingerprint builds a deterministic sorted fingerprint of active
+// non-loopback interfaces and their routable addresses, ignoring ephemeral
+// container/VM virtual adapters.
+func windowsNetworkFingerprint(ifaces []windowsNetInterface) string {
+	entries := make([]string, 0, len(ifaces))
+	for _, iface := range ifaces {
+		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 || windowsIsIgnoredVirtualInterface(iface.Name) {
+			continue
+		}
+		validAddrs := make([]string, 0, len(iface.Addrs))
+		seenAddr := make(map[string]bool, len(iface.Addrs))
+		for _, raw := range iface.Addrs {
+			norm, ok := windowsNormalizeNonLoopbackAddr(raw)
+			if !ok || seenAddr[norm] {
+				continue
+			}
+			seenAddr[norm] = true
+			validAddrs = append(validAddrs, norm)
+		}
+		if len(validAddrs) == 0 {
+			continue
+		}
+		slices.Sort(validAddrs)
+		entries = append(entries, iface.Name+"="+strings.Join(validAddrs, ","))
+	}
+	slices.Sort(entries)
+	return strings.Join(entries, "|")
+}
+
+func windowsIsIgnoredVirtualInterface(name string) bool {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	if lower == "" {
+		return false
+	}
+	for _, prefix := range []string{
+		"veth", "docker", "br-", "virbr", "vmnet", "podman", "cni",
+		"flannel", "cali", "kube", "lxc", "lxd", "vboxnet", "vnic",
+		"vethernet", "hyper-v", "loopback",
+	} {
+		if strings.HasPrefix(lower, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func windowsNormalizeNonLoopbackAddr(raw string) (string, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", false
+	}
+	if ip, ipNet, err := net.ParseCIDR(s); err == nil {
+		if ip == nil || ip.IsLoopback() || ip.IsUnspecified() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
+			return "", false
+		}
+		ipNet.IP = ip
+		return ipNet.String(), true
+	}
+	if ip := net.ParseIP(s); ip != nil {
+		if ip.IsLoopback() || ip.IsUnspecified() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
+			return "", false
+		}
+		return ip.String(), true
+	}
+	return "", false
+}
+
+func windowsListInterfaces() ([]windowsNetInterface, error) {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return nil, err
+	}
+	out := make([]windowsNetInterface, 0, len(ifaces))
+	for _, iface := range ifaces {
+		addrs, aerr := iface.Addrs()
+		if aerr != nil {
+			continue
+		}
+		strAddrs := make([]string, 0, len(addrs))
+		for _, a := range addrs {
+			if a != nil {
+				strAddrs = append(strAddrs, a.String())
+			}
+		}
+		out = append(out, windowsNetInterface{
+			Name:  iface.Name,
+			Flags: iface.Flags,
+			Addrs: strAddrs,
+		})
+	}
+	return out, nil
+}

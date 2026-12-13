@@ -1,10 +1,15 @@
-# Gemini Desktop for Linux
+# Gemini Desktop (Linux & Windows Enhanced)
 
 中文 | [English](README.en.md)
 
-Google 官方 Gemini 桌面应用的非官方 Linux 移植版，面向 `x86_64`。项目以 Windows Teamfood `1.25.4` 为上游，通过 Electron 运行官方应用资源，并用 Rust 原生模块和 Go 连接器实现 Linux 桌面集成与本地 Tasks。
+本仓库基于 [`xxnuo/gemini-desktop-linux`](https://github.com/xxnuo/gemini-desktop-linux) 分叉维护，在完整保留 Linux `x86_64` 移植版的同时，新增了 **Windows x64 便携增强版（[`windows/`](windows/)）**，复用同一套 Go 本地任务协议与用户脚本引擎。
 
-## 安装
+## Windows x64 便携增强版
+
+- **特性**：支持官方 Prod `1.27.4` 与 Teamfood `1.27.2` 双基线，内置 Windows 本地 Tasks 连接器（`EnhancedTasks.exe`，含文件读写/搜索/多模态附件、Job Object 命令/Python 执行、本地与 Antigravity MCP、CDP 浏览器工具、Google Drive 读写及安全路径边界）、用户脚本管理（新增 [`userscripts/hide-suggestions.js`](userscripts/hide-suggestions.js) 与 [`userscripts/perf-long-chat.js`](userscripts/perf-long-chat.js)）以及生成状态感知的防冻帧与性能优化。
+- **快速构建**：在 Windows 仓库根目录运行 `python -B windows/build.py --teamfood`（或 `python -B windows/build.py`），产物输出到 `dist/GeminiEnhanced/`。完整使用说明、能力开关与测试命令见 [`windows/README.md`](windows/README.md)。
+
+## Linux 安装（原版）
 
 Arch Linux 用户可通过 AUR 安装（推荐直接使用 CI 预编译的 `-bin` 包，无需拉取上游包或本机编译）：
 

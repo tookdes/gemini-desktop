@@ -14,4 +14,5 @@ gemini-desktop-bin/src/
 gemini-desktop-bin/pkg/
 gemini-desktop-bin/*.crx3
 gemini-desktop-bin/*.pkg.tar.*
-
+__pycache__/
+*.py[cod]
