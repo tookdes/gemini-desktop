@@ -71,7 +71,7 @@ test('normalizeProxyConfig validates modes, schemes, ports, and URL shorthands',
   assert.equal(fromUrl.config.host, '::1');
   assert.equal(fromUrl.config.port, '1080');
 
-  // Pasting a URL with a default port must NOT inherit a stale old port.
+  // Pasting a URL with an explicit default port must NOT inherit a stale old port.
   const defaultPortUrl = proxy.normalizeProxyConfig({
     mode: 'custom',
     host: makeUrl('http', 'proxy.example.com', 80),
@@ -80,6 +80,16 @@ test('normalizeProxyConfig validates modes, schemes, ports, and URL shorthands',
   assert.equal(defaultPortUrl.ok, true);
   assert.equal(defaultPortUrl.config.host, 'proxy.example.com');
   assert.equal(defaultPortUrl.config.port, '80');
+
+  // Pasting a URL WITHOUT a port must preserve a separately entered port.
+  const hostWithoutPortUrl = proxy.normalizeProxyConfig({
+    mode: 'custom',
+    host: 'http://proxy.example.com',
+    port: '7890',
+  });
+  assert.equal(hostWithoutPortUrl.ok, true);
+  assert.equal(hostWithoutPortUrl.config.host, 'proxy.example.com');
+  assert.equal(hostWithoutPortUrl.config.port, '7890');
 
   const hostWithScheme = proxy.normalizeProxyConfig({
     mode: 'custom',
@@ -117,6 +127,24 @@ test('loadProxyConfig and saveProxyConfig persist and recover safely', t => {
   assert.equal(loaded.scheme, 'socks5');
   assert.equal(loaded.host, LOOPBACK);
   assert.equal(loaded.port, '10808');
+
+  // Legacy SOCKS5 config with saved credentials must migrate by stripping creds, not drop to system.
+  fs.writeFileSync(path.join(dir, proxy.PROXY_FILE), JSON.stringify({
+    mode: 'custom',
+    scheme: 'socks5',
+    host: LOOPBACK,
+    port: '10808',
+    username: 'legacy-user',
+    password: 'legacy-pass',
+    bypass: 'localhost',
+  }), 'utf8');
+  const migrated = proxy.loadProxyConfig(dir);
+  assert.equal(migrated.mode, 'custom');
+  assert.equal(migrated.scheme, 'socks5');
+  assert.equal(migrated.host, LOOPBACK);
+  assert.equal(migrated.port, '10808');
+  assert.equal(migrated.username, '');
+  assert.equal(migrated.password, '');
 
   fs.writeFileSync(path.join(dir, proxy.PROXY_FILE), '{corrupt json', 'utf8');
   assert.deepEqual(proxy.loadProxyConfig(dir), proxy.defaultProxyConfig());

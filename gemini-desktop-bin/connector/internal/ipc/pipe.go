@@ -94,6 +94,7 @@ type Reply struct {
 	FileBackups          *bool         `json:"file_backups,omitempty"`
 	Devices              []DeviceEntry `json:"devices,omitempty"`
 	CurrentDeviceID      string        `json:"current_device_id,omitempty"`
+	PartialErrors        []string      `json:"partial_errors,omitempty"`
 }
 
 // Event represents FOLDERS_CHANGED or TOKEN_REQUEST push events.
@@ -143,7 +144,7 @@ type Hooks struct {
 	BackupPolicy       func() bool
 	OnSetBackupPolicy  func(fileBackups *bool) (fileBackupsOn bool, err error)
 	OnSetProxy         func(mode, rawURL, bypass string) error
-	OnListDevices      func() (devices []DeviceEntry, currentDeviceID string, err error)
+	OnListDevices      func() (devices []DeviceEntry, currentDeviceID string, partialErrors []string, err error)
 	OnUnregisterDevice func(deviceID string, targetSurface int32) error
 	OnReregisterDevice func() error
 	Logger             *log.Logger
@@ -567,12 +568,14 @@ func (s *Server) handleMessage(msg *Message) bool {
 			s.sendReply(Reply{ID: msg.ID, OK: false, Error: "device listing is not available"})
 			return false
 		}
-		devices, currentID, err := s.hooks.OnListDevices()
-		if err != nil {
-			s.sendReply(Reply{ID: msg.ID, OK: false, Error: err.Error()})
-			return false
-		}
-		s.sendReply(Reply{ID: msg.ID, OK: true, Devices: devices, CurrentDeviceID: currentID})
+		go func(id string, fn func() ([]DeviceEntry, string, []string, error)) {
+			devices, currentID, partialErrors, err := fn()
+			if err != nil {
+				s.sendReply(Reply{ID: id, OK: false, Error: err.Error(), PartialErrors: partialErrors})
+				return
+			}
+			s.sendReply(Reply{ID: id, OK: true, Devices: devices, CurrentDeviceID: currentID, PartialErrors: partialErrors})
+		}(msg.ID, s.hooks.OnListDevices)
 	case "UNREGISTER_DEVICE":
 		if s.hooks.OnUnregisterDevice == nil {
 			s.sendReply(Reply{ID: msg.ID, OK: false, Error: "device unregistration is not available"})
@@ -583,21 +586,25 @@ func (s *Server) handleMessage(msg *Message) bool {
 			s.sendReply(Reply{ID: msg.ID, OK: false, Error: "device_id is required"})
 			return false
 		}
-		if err := s.hooks.OnUnregisterDevice(devID, msg.TargetSurface); err != nil {
-			s.sendReply(Reply{ID: msg.ID, OK: false, Error: err.Error()})
-			return false
-		}
-		s.sendReply(Reply{ID: msg.ID, OK: true})
+		go func(id, dev string, surface int32, fn func(string, int32) error) {
+			if err := fn(dev, surface); err != nil {
+				s.sendReply(Reply{ID: id, OK: false, Error: err.Error()})
+				return
+			}
+			s.sendReply(Reply{ID: id, OK: true})
+		}(msg.ID, devID, msg.TargetSurface, s.hooks.OnUnregisterDevice)
 	case "REREGISTER_DEVICE":
 		if s.hooks.OnReregisterDevice == nil {
 			s.sendReply(Reply{ID: msg.ID, OK: false, Error: "device registration is not available"})
 			return false
 		}
-		if err := s.hooks.OnReregisterDevice(); err != nil {
-			s.sendReply(Reply{ID: msg.ID, OK: false, Error: err.Error()})
-			return false
-		}
-		s.sendReply(Reply{ID: msg.ID, OK: true})
+		go func(id string, fn func() error) {
+			if err := fn(); err != nil {
+				s.sendReply(Reply{ID: id, OK: false, Error: err.Error()})
+				return
+			}
+			s.sendReply(Reply{ID: id, OK: true})
+		}(msg.ID, s.hooks.OnReregisterDevice)
 	default:
 		s.log.Printf("[connector] Session pipe: ignoring unknown cmd %q.", msg.Cmd)
 		if msg.ID != "" {

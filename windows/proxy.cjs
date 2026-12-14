@@ -117,8 +117,15 @@ function normalizeProxyConfig(input) {
     }
     scheme = normalizeScheme(parsed.protocol.replace(/:$/, ''));
     host = stripBrackets(parsed.hostname);
+    const authority = rawUrl.replace(/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//, '').split(/[/?#]/)[0];
+    const hostPart = authority.includes('@') ? authority.slice(authority.lastIndexOf('@') + 1) : authority;
+    const hasExplicitPort = /:\d+$/.test(hostPart);
     const defaultPorts = {http: '80', https: '443', socks5: '1080', socks5h: '1080'};
-    port = parsed.port || defaultPorts[scheme] || '';
+    if (parsed.port) {
+      port = parsed.port;
+    } else if (hasExplicitPort || !port) {
+      port = defaultPorts[scheme] || '';
+    }
     if (!username && parsed.username) {
       try { username = decodeURIComponent(parsed.username); } catch { username = parsed.username; }
     }
@@ -172,6 +179,14 @@ function loadProxyConfig(baseDir) {
     const parsed = JSON.parse(raw);
     const norm = normalizeProxyConfig(parsed);
     if (norm.ok) return norm.config;
+    if (parsed && typeof parsed === 'object') {
+      const mode = String(parsed.mode ?? '').trim().toLowerCase();
+      const scheme = normalizeScheme(parsed.scheme);
+      if (mode === 'custom' && (scheme === 'socks5' || scheme === 'socks5h') && (parsed.username || parsed.password)) {
+        const migrated = normalizeProxyConfig({...parsed, username: '', password: ''});
+        if (migrated.ok) return migrated.config;
+      }
+    }
   } catch {}
   return defaultProxyConfig();
 }

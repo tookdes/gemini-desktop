@@ -7,6 +7,8 @@ import (
 	"io"
 	"log"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os/exec"
 	"path/filepath"
 	"regexp"
@@ -238,5 +240,89 @@ func TestWindowsStreamOpenerResetsTransportOnRetryAndError(t *testing.T) {
 	}
 	if resets != 2 || retries != 1 {
 		t.Fatalf("canceled resets=%d retries=%d, want 2, 1", resets, retries)
+	}
+}
+
+func TestWindowsDeviceManagementPartialErrorsAndSelfGuard(t *testing.T) {
+	var winDevices []*proto.RegisteredDevice
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		frame, err := rpc.ReadFrame(r.Body)
+		if err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		var req proto.ListDevicesRequest
+		if err := proto.Unmarshal(frame, &req); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		// Simulate Linux surface failing with gRPC Internal (13).
+		if len(req.TargetSurfaces) == 1 && req.TargetSurfaces[0] == proto.TargetSurfaceLinux {
+			w.Header().Set("Content-Type", "application/grpc")
+			w.Header().Set("Grpc-Status", "13")
+			w.Header().Set("Grpc-Message", "linux backend error")
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		var resp proto.ListDevicesResponse
+		if len(req.TargetSurfaces) == 1 && req.TargetSurfaces[0] == proto.TargetSurfaceWindows {
+			resp.Devices = winDevices
+		}
+		rb, _ := proto.Marshal(&resp)
+		w.Header().Set("Content-Type", "application/grpc")
+		w.Header().Set("Trailer", "Grpc-Status")
+		w.WriteHeader(http.StatusOK)
+		_ = rpc.WriteFrame(w, rb)
+		w.Header().Set("Grpc-Status", "0")
+	}))
+	srv.EnableHTTP2 = true
+	srv.StartTLS()
+	defer srv.Close()
+
+	tokens := NewTokenSink(log.New(io.Discard, "", 0))
+	tokens.Set("ya29.test", time.Now().Add(time.Hour).UnixMilli(), "acct-1")
+	client, err := rpc.NewClient(rpc.ClientConfig{
+		Endpoint:      srv.URL,
+		TLSConfig:     srv.Client().Transport.(*http.Transport).TLSClientConfig,
+		TokenProvider: tokens,
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	defer client.Close()
+
+	wc := &windowsConnector{
+		log:       log.New(io.Discard, "", 0),
+		deviceID:  "DEV-SELF",
+		tokens:    tokens,
+		rpcClient: client,
+	}
+
+	// Case 1: One surface fails and other surfaces return 0 devices -> MUST return an error, not an empty list.
+	if _, _, partial, err := wc.listRegisteredDevices(); err == nil || len(partial) == 0 {
+		t.Fatalf("expected error + partialErrors when a surface fails and 0 devices found, got err=%v partial=%v", err, partial)
+	}
+
+	// Case 2: One surface fails while Windows returns a device -> returns device AND non-empty partialErrors.
+	winDevices = []*proto.RegisteredDevice{
+		{
+			DeliveryToken: "tok-self",
+			DesktopDeviceInfo: &proto.DesktopDeviceInfo{
+				DeviceName: "THIS-PC",
+				DeviceID:   "DEV-SELF",
+			},
+		},
+	}
+	devs, curID, partial, err := wc.listRegisteredDevices()
+	if err != nil {
+		t.Fatalf("unexpected error when partial devices available: %v", err)
+	}
+	if curID != "DEV-SELF" || len(devs) != 1 || !devs[0].IsCurrent || len(partial) != 1 {
+		t.Fatalf("unexpected result: curID=%q devs=%+v partial=%v", curID, devs, partial)
+	}
+
+	// Case 3: Unregistering the current active device must be rejected.
+	if err := wc.unregisterRegisteredDevice("dev-self", int32(proto.TargetSurfaceWindows)); err == nil {
+		t.Fatal("expected error when unregistering current active device")
 	}
 }

@@ -178,7 +178,8 @@ function register(ipc, authorized) {
   ipc.handleIpc('settings:enhanced-status',ev=>{
     if(!guard(ev)||!host) return null;
     const tab=pendingTab; pendingTab=undefined;
-    return {...host.status(),tab,registration,consent:!!granted&&granted===host.account(),...activity.state()};
+    const accountKey=host.account()||'';
+    return {...host.status(),accountKey,tab,registration,consent:!!granted&&granted===accountKey,...activity.state()};
   });
   ipc.handleIpc('settings:enhanced-policy',async ev=>{
     if(!guard(ev)||!host||typeof host.policy!=='function') return null;
@@ -261,27 +262,36 @@ function register(ipc, authorized) {
   });
   ipc.handleIpc('settings:enhanced-devices',async ev=>{
     if(!guard(ev)||!host||typeof host.listDevices!=='function') return {ok:false,error:'connector-unavailable'};
+    const accountKey=host.account()||'';
+    if(!accountKey || !granted || granted!==accountKey) return {ok:false,error:'not-authorized',accountKey};
     try{
       const r=await host.listDevices();
-      if(!r) return {ok:false,error:'connector-unavailable'};
-      if(r.ok!==true) return {ok:false,error:r.error||'failed'};
+      if(!r) return {ok:false,error:'timeout-or-disconnected',accountKey};
+      if(r.ok!==true) return {ok:false,error:r.error||'failed',partialErrors:Array.isArray(r.partial_errors)?r.partial_errors:[],accountKey};
+      if((host.account()||'')!==accountKey) return {ok:false,error:'account-changed',accountKey:host.account()||''};
       return {
         ok:true,
+        accountKey,
         currentDeviceId: typeof r.current_device_id==='string'?r.current_device_id:'',
         devices: Array.isArray(r.devices)?r.devices:[],
+        partialErrors: Array.isArray(r.partial_errors)?r.partial_errors:[],
       };
     }catch(err){
-      return {ok:false,error:err?.message||String(err)};
+      return {ok:false,error:err?.message||String(err),accountKey};
     }
   });
   ipc.handleIpc('settings:enhanced-unregister-device',async(ev,arg)=>{
     if(!guard(ev)||!host||typeof host.unregisterDevice!=='function') return {ok:false,error:'connector-unavailable'};
+    const accountKey=host.account()||'';
+    if(!accountKey || !granted || granted!==accountKey) return {ok:false,error:'not-authorized'};
+    const expectedAccount=typeof arg?.accountKey==='string'?arg.accountKey:'';
+    if(expectedAccount && expectedAccount!==accountKey) return {ok:false,error:'account-changed'};
     const deviceId=typeof arg==='string'?arg.trim():typeof arg?.deviceId==='string'?arg.deviceId.trim():'';
     const targetSurface=Number.isInteger(arg?.targetSurface)?arg.targetSurface:0;
     if(!deviceId) return {ok:false,error:'device_id is required'};
     try{
       const r=await host.unregisterDevice(deviceId,targetSurface);
-      if(!r) return {ok:false,error:'connector-unavailable'};
+      if(!r) return {ok:false,error:'timeout-or-disconnected'};
       if(r.ok!==true) return {ok:false,error:r.error||'failed'};
       return {ok:true};
     }catch(err){
@@ -290,9 +300,11 @@ function register(ipc, authorized) {
   });
   ipc.handleIpc('settings:enhanced-reregister-device',async ev=>{
     if(!guard(ev)||!host||typeof host.reregisterDevice!=='function') return {ok:false,error:'connector-unavailable'};
+    const accountKey=host.account()||'';
+    if(!accountKey || !granted || granted!==accountKey) return {ok:false,error:'not-authorized'};
     try{
       const r=await host.reregisterDevice();
-      if(!r) return {ok:false,error:'connector-unavailable'};
+      if(!r) return {ok:false,error:'timeout-or-disconnected'};
       if(r.ok!==true) return {ok:false,error:r.error||'failed'};
       return {ok:true};
     }catch(err){
