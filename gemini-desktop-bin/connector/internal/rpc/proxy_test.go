@@ -141,3 +141,39 @@ func TestProxyFuncBypass(t *testing.T) {
 		t.Fatalf("wildcard bypass ProxyFunc = (%v, %v), want (nil, nil)", got, err)
 	}
 }
+
+func TestSetProxyIfChangedAndInitFromEnv(t *testing.T) {
+	t.Cleanup(func() { _ = SetProxy("", "", "") })
+	loopback := "127.0.0.1"
+	customProxy := testProxyURL("socks5", loopback, 1080)
+
+	if err := SetProxy("direct", "", ""); err != nil {
+		t.Fatalf("SetProxy(direct): %v", err)
+	}
+	changed, err := SetProxyIfChanged("direct", "", "")
+	if err != nil || changed {
+		t.Fatalf("repeated direct SetProxyIfChanged = (%v, %v), want (false, nil)", changed, err)
+	}
+
+	changed, err = SetProxyIfChanged("custom", customProxy, "*.local")
+	if err != nil || !changed {
+		t.Fatalf("direct->custom SetProxyIfChanged = (%v, %v), want (true, nil)", changed, err)
+	}
+	changed, err = SetProxyIfChanged("custom", customProxy, "*.local")
+	if err != nil || changed {
+		t.Fatalf("repeated custom SetProxyIfChanged = (%v, %v), want (false, nil)", changed, err)
+	}
+
+	wantEnvProxy := testProxyURL("http", loopback, 7890)
+	t.Setenv("GEMINI_PROXY_MODE", "custom")
+	t.Setenv("GEMINI_PROXY_URL", wantEnvProxy)
+	t.Setenv("GEMINI_PROXY_BYPASS", "*.corp.local")
+	if err := InitProxyFromEnv(); err != nil {
+		t.Fatalf("InitProxyFromEnv: %v", err)
+	}
+	req, _ := http.NewRequest(http.MethodGet, "https://example.com/", nil)
+	got, err := ProxyFunc(req)
+	if err != nil || got == nil || got.String() != wantEnvProxy {
+		t.Fatalf("ProxyFunc after InitProxyFromEnv = (%v, %v), want %s", got, err, wantEnvProxy)
+	}
+}

@@ -91,6 +91,14 @@ func NewAttachmentManager(tokens SkillTokenProvider, logger *log.Logger) *Attach
 	return m
 }
 
+// CloseIdleConnections drops idle pooled connections on the attachment HTTP client.
+func (m *AttachmentManager) CloseIdleConnections() {
+	if m == nil || m.httpClient == nil {
+		return
+	}
+	m.httpClient.CloseIdleConnections()
+}
+
 // SetUploadURLForTest overrides the Scotty upload endpoint and enables loopback HTTP for tests.
 func (m *AttachmentManager) SetUploadURLForTest(uploadURL string) {
 	if m == nil {

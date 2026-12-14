@@ -159,6 +159,15 @@ func newWindowsConnector(stateDir string, logger *log.Logger) (*windowsConnector
 		},
 	}
 
+	// Initialize dynamic proxy and install rpc.ProxyFunc on DefaultTransport BEFORE
+	// constructing AttachmentManager/MCP/Skills/Drive so cloned transports inherit it.
+	if err := rpc.InitProxyFromEnv(); err != nil {
+		logger.Printf("[connector] Warning: invalid startup proxy config: %v", err)
+	}
+	if dt, ok := http.DefaultTransport.(*http.Transport); ok {
+		dt.Proxy = rpc.ProxyFunc
+	}
+
 	w.attachments = tools.NewAttachmentManager(w.tokens, logger)
 	w.mcp = tools.NewMcpManager(resolveWindowsMcpConfigPath(stateDir, policyStore.UseAntigravityMcp()), logger)
 	w.mcp.SetAttachments(w.attachments)
@@ -182,12 +191,6 @@ func newWindowsConnector(stateDir string, logger *log.Logger) (*windowsConnector
 		NetworkPolicy:       proto.NetworkAccessAsk,
 		Logger:              logger,
 	})
-
-	// Route stdlib HTTP clients (Drive, Skills, Attachments, Remote MCP) through
-	// the shared dynamic proxy so runtime proxy updates apply uniformly.
-	if dt, ok := http.DefaultTransport.(*http.Transport); ok {
-		dt.Proxy = rpc.ProxyFunc
-	}
 
 	// Real production gRPC endpoint; authentication is supplied by the TokenSink.
 	endpoint, err := rpc.ResolveEndpoint(rpc.EnvProd, "")
@@ -401,11 +404,18 @@ func newWindowsConnector(stateDir string, logger *log.Logger) (*windowsConnector
 			return next.FileBackups, nil
 		},
 		OnSetProxy: func(mode, rawURL, bypass string) error {
-			if err := rpc.SetProxy(mode, rawURL, bypass); err != nil {
+			changed, err := rpc.SetProxyIfChanged(mode, rawURL, bypass)
+			if err != nil {
 				return err
+			}
+			if !changed {
+				return nil
 			}
 			if dt, ok := http.DefaultTransport.(*http.Transport); ok {
 				dt.CloseIdleConnections()
+			}
+			if w.attachments != nil {
+				w.attachments.CloseIdleConnections()
 			}
 			if w.rpcClient != nil {
 				w.rpcClient.Close()

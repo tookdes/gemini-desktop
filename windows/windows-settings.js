@@ -238,8 +238,11 @@
     const fPass=makeField('ge-proxy-pass','密码（可选）','password','留空表示无需认证');
     grid2.append(fUser.box,fPass.box);
 
+    const authHint=document.createElement('small');authHint.id='ge-proxy-auth-hint';authHint.hidden=true;
+    authHint.textContent='Chromium 的 SOCKS5 代理不支持用户名/密码认证，如需认证请改用 HTTP/HTTPS 代理。';
+
     const fBypass=makeField('ge-proxy-bypass','绕过列表（逗号分隔）','text','localhost,127.0.0.1,::1');
-    customWrap.append(grid1,grid2,fBypass.box);
+    customWrap.append(grid1,grid2,authHint,fBypass.box);
 
     const actions=document.createElement('div');actions.className='ge-proxy-actions';
     const btnTest=document.createElement('button');btnTest.type='button';btnTest.id='ge-proxy-test';btnTest.className='btn-action btn-primary';btnTest.textContent='测试连接';
@@ -252,6 +255,7 @@
     if(anchor)anchor.after(card);else pane.prepend(card);
 
     let proxyDirty=false;
+    let formVersion=0;
     let busy=false;
     const inputs=[modeSel,fScheme.ctrl,fHost.ctrl,fPort.ctrl,fUser.ctrl,fPass.ctrl,fBypass.ctrl];
 
@@ -261,6 +265,14 @@
     }
     function syncCustomVisibility(){
       customWrap.hidden=modeSel.value!=='custom';
+      const isSocks=fScheme.ctrl.value==='socks5' || fScheme.ctrl.value==='socks5h';
+      fUser.ctrl.disabled=isSocks;
+      fPass.ctrl.disabled=isSocks;
+      authHint.hidden=!isSocks;
+      if(isSocks){
+        fUser.ctrl.value='';
+        fPass.ctrl.value='';
+      }
     }
     function setBusy(next){
       busy=next;
@@ -288,28 +300,30 @@
       syncCustomVisibility();
     }
     function collectForm(){
+      const isSocks=fScheme.ctrl.value==='socks5' || fScheme.ctrl.value==='socks5h';
       return {
         mode:modeSel.value,
         scheme:fScheme.ctrl.value,
         host:fHost.ctrl.value.trim(),
         port:fPort.ctrl.value.trim(),
-        username:fUser.ctrl.value,
-        password:fPass.ctrl.value,
+        username:isSocks?'':fUser.ctrl.value,
+        password:isSocks?'':fPass.ctrl.value,
         bypass:fBypass.ctrl.value.trim(),
       };
     }
 
     for(const ctrl of inputs){
-      ctrl.addEventListener('input',()=>{proxyDirty=true;});
-      ctrl.addEventListener('change',()=>{proxyDirty=true;syncCustomVisibility();});
+      ctrl.addEventListener('input',()=>{proxyDirty=true;formVersion++;});
+      ctrl.addEventListener('change',()=>{proxyDirty=true;formVersion++;syncCustomVisibility();});
     }
 
     async function loadProxy(force){
+      const reqVer=formVersion;
       try{
         const data=await api.getProxy();
         if(!data)return;
         renderSystemHint(data.systemProxy);
-        if(force || !proxyDirty){
+        if((force && reqVer===formVersion) || (!proxyDirty && reqVer===formVersion)){
           fillForm(data);
           proxyDirty=false;
         }
@@ -318,16 +332,25 @@
 
     btnTest.addEventListener('click',async event=>{
       if(!event.isTrusted || busy || typeof api.testProxy!=='function')return;
+      const reqVer=formVersion;
       setBusy(true);
       setStatus('正在测试连接…','');
       try{
         const res=await api.testProxy(collectForm());
+        if(reqVer!==formVersion){
+          setStatus('表单已修改，请重新测试当前配置','warn');
+          return;
+        }
         if(res && res.ok){
           setStatus(`连接成功 · HTTP ${res.status} · ${res.latencyMs} ms`,'ok');
         }else{
           setStatus(`连接失败：${res?.error || (res?.status ? 'HTTP '+res.status : '无法连接')}`,'err');
         }
       }catch(err){
+        if(reqVer!==formVersion){
+          setStatus('表单已修改，请重新测试当前配置','warn');
+          return;
+        }
         setStatus(`连接失败：${err?.message||String(err)}`,'err');
       }finally{
         setBusy(false);
@@ -336,15 +359,24 @@
 
     btnSave.addEventListener('click',async event=>{
       if(!event.isTrusted || busy || typeof api.setProxy!=='function')return;
+      const reqVer=formVersion;
       setBusy(true);
       setStatus('正在保存并应用…','');
       try{
         const res=await api.setProxy(collectForm());
         if(res && res.ok){
-          proxyDirty=false;
-          fillForm(res.config);
           renderSystemHint(res.systemProxy);
-          setStatus(res.connectorApplied?'已保存并应用（连接器已同步）':'已保存并应用','ok');
+          if(reqVer===formVersion){
+            proxyDirty=false;
+            fillForm(res.config);
+          }
+          const staleNote=reqVer!==formVersion?'（表单有未保存的新修改）':'';
+          if(res.connectorApplied){
+            const restartNote=res.restartRecommended?'；原生登录/令牌刷新建议重启应用以应用新代理':'';
+            setStatus(`已保存并应用（网页与连接器已同步${restartNote}）${staleNote}`,res.restartRecommended||staleNote?'warn':'ok');
+          }else{
+            setStatus(`已保存并应用到网页，但本机任务连接器未同步（请重启应用以使原生登录与连接器生效）${staleNote}`,'warn');
+          }
         }else{
           setStatus(`保存失败：${res?.error||'无效配置'}`,'err');
         }
@@ -393,8 +425,10 @@
       .ge-proxy-actions{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-top:4px}
       #ge-proxy-save{background:var(--primary-blue);color:var(--primary-on-blue,#062e6f);border-color:transparent}
       #ge-proxy-save:hover:not(:disabled){opacity:.9}
+      #ge-proxy-auth-hint{display:block;font-size:12px;color:var(--warning-color,#e09c25);margin:-4px 0 2px}
       #ge-proxy-status{font-size:12px;color:var(--text-secondary)}
       #ge-proxy-status[data-state=ok]{color:#21966b}
+      #ge-proxy-status[data-state=warn]{color:var(--warning-color,#e09c25)}
       #ge-proxy-status[data-state=err]{color:var(--btn-danger-color,#d93025)}
       @media(max-width:700px){.modal-body{min-width:0}.sidebar{max-width:152px}.tab-content{min-width:0;overflow-wrap:anywhere}.ge-proxy-grid,.ge-proxy-grid-2{grid-template-columns:1fr}}
     `;

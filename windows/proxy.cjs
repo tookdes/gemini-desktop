@@ -117,7 +117,8 @@ function normalizeProxyConfig(input) {
     }
     scheme = normalizeScheme(parsed.protocol.replace(/:$/, ''));
     host = stripBrackets(parsed.hostname);
-    if (parsed.port) port = parsed.port;
+    const defaultPorts = {http: '80', https: '443', socks5: '1080', socks5h: '1080'};
+    port = parsed.port || defaultPorts[scheme] || '';
     if (!username && parsed.username) {
       try { username = decodeURIComponent(parsed.username); } catch { username = parsed.username; }
     }
@@ -147,6 +148,9 @@ function normalizeProxyConfig(input) {
       return {ok: false, error: 'Proxy port must be between 1 and 65535'};
     }
     port = String(portNum);
+    if ((scheme === 'socks5' || scheme === 'socks5h') && (username || password)) {
+      return {ok: false, error: 'SOCKS5 proxy authentication is not supported by Chromium; use HTTP/HTTPS or leave credentials blank'};
+    }
   } else if (port) {
     if (!/^\d{1,5}$/.test(port) || Number(port) < 1 || Number(port) > 65535) {
       port = '';
@@ -300,6 +304,13 @@ function readWindowsSystemProxy() {
   }
 }
 
+function formatNoProxyEnv(raw) {
+  const tokens = parseBypassTokens(ensureLoopbackBypass(raw, false))
+    .filter(t => t.toLowerCase() !== '<local>')
+    .map(t => (t.startsWith('*.') ? t.slice(1) : t));
+  return [...new Set(tokens)].join(',');
+}
+
 function toChromiumProxyConfig(cfg) {
   const c = cfg || defaultProxyConfig();
   if (c.mode === 'direct') {
@@ -313,7 +324,8 @@ function toChromiumProxyConfig(cfg) {
     const chromeScheme = c.scheme === 'socks5h' ? 'socks5' : normalizeScheme(c.scheme);
     const proxyRules = `${chromeScheme}://${formatHostPort(c.host, c.port)}`;
     const proxyBypassRules = ensureLoopbackBypass(c.bypass, true);
-    const auth = c.username ? {username: c.username, password: c.password || ''} : null;
+    const allowAuth = chromeScheme === 'http' || chromeScheme === 'https';
+    const auth = allowAuth && c.username ? {username: c.username, password: c.password || ''} : null;
     return {
       proxyConfig: {mode: 'fixed_servers', proxyRules, proxyBypassRules},
       auth,
@@ -360,7 +372,7 @@ function applyProxyEnv(env, connCfg, originalEnv = {}) {
     return target;
   }
   if (cfg.mode === 'custom' && cfg.url) {
-    const bypass = ensureLoopbackBypass(cfg.bypass, false);
+    const bypass = formatNoProxyEnv(cfg.bypass);
     target.HTTP_PROXY = cfg.url;
     target.HTTPS_PROXY = cfg.url;
     target.ALL_PROXY = cfg.url;
@@ -377,6 +389,30 @@ function applyProxyEnv(env, connCfg, originalEnv = {}) {
     } else {
       delete target[key];
     }
+  }
+  return target;
+}
+
+// Prepare environment for the Go connector child process: keep standard HTTP_PROXY/HTTPS_PROXY
+// at originalEnv (so Go's http.ProxyFromEnvironment is never poisoned by a startup custom proxy)
+// and pass the effective route through GEMINI_PROXY_* so startup and SET_PROXY share one path.
+function applyConnectorStartupEnv(env, connCfg, originalEnv = {}) {
+  const target = env || {};
+  const cfg = connCfg || {mode: 'system', url: '', bypass: ''};
+  for (const key of PROXY_ENV_KEYS) {
+    if (originalEnv && originalEnv[key] !== undefined) {
+      target[key] = originalEnv[key];
+    } else {
+      delete target[key];
+    }
+  }
+  target.GEMINI_PROXY_MODE = cfg.mode || 'system';
+  if (cfg.mode === 'custom' && cfg.url) {
+    target.GEMINI_PROXY_URL = cfg.url;
+    target.GEMINI_PROXY_BYPASS = ensureLoopbackBypass(cfg.bypass, false);
+  } else {
+    delete target.GEMINI_PROXY_URL;
+    delete target.GEMINI_PROXY_BYPASS;
   }
   return target;
 }
@@ -415,6 +451,7 @@ module.exports = {
   toChromiumProxyConfig,
   toConnectorProxyConfig,
   applyProxyEnv,
+  applyConnectorStartupEnv,
   applyChromiumSwitches,
   applySessionProxy,
 };

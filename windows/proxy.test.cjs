@@ -34,7 +34,7 @@ test('normalizeProxyConfig validates modes, schemes, ports, and URL shorthands',
 
   const custom = proxy.normalizeProxyConfig({
     mode: 'custom',
-    scheme: 'socks5h',
+    scheme: 'http',
     host: LOOPBACK,
     port: 7890,
     username: 'alice',
@@ -44,13 +44,23 @@ test('normalizeProxyConfig validates modes, schemes, ports, and URL shorthands',
   assert.equal(custom.ok, true);
   assert.deepEqual(custom.config, {
     mode: 'custom',
-    scheme: 'socks5h',
+    scheme: 'http',
     host: LOOPBACK,
     port: '7890',
     username: 'alice',
     password: 's:p',
     bypass: '*.local,192.0.2.0/24',
   });
+
+  // SOCKS5 / SOCKS5H authentication is rejected (unsupported by Chromium).
+  assert.equal(proxy.normalizeProxyConfig({
+    mode: 'custom',
+    scheme: 'socks5h',
+    host: LOOPBACK,
+    port: 1080,
+    username: 'alice',
+    password: 'pw',
+  }).ok, false);
 
   const fromUrl = proxy.normalizeProxyConfig({
     mode: 'custom',
@@ -60,6 +70,16 @@ test('normalizeProxyConfig validates modes, schemes, ports, and URL shorthands',
   assert.equal(fromUrl.config.scheme, 'socks5');
   assert.equal(fromUrl.config.host, '::1');
   assert.equal(fromUrl.config.port, '1080');
+
+  // Pasting a URL with a default port must NOT inherit a stale old port.
+  const defaultPortUrl = proxy.normalizeProxyConfig({
+    mode: 'custom',
+    host: makeUrl('http', 'proxy.example.com', 80),
+    port: '7890',
+  });
+  assert.equal(defaultPortUrl.ok, true);
+  assert.equal(defaultPortUrl.config.host, 'proxy.example.com');
+  assert.equal(defaultPortUrl.config.port, '80');
 
   const hostWithScheme = proxy.normalizeProxyConfig({
     mode: 'custom',
@@ -154,7 +174,18 @@ test('toChromiumProxyConfig maps modes, socks5h, auth, and bypass rules', () => 
   assert.ok(socks.proxyConfig.proxyBypassRules.includes('*.internal'));
   assert.ok(socks.proxyConfig.proxyBypassRules.includes('localhost'));
   assert.ok(socks.proxyConfig.proxyBypassRules.includes('<local>'));
-  assert.deepEqual(socks.auth, {username: 'bob', password: 'pw1'});
+  assert.equal(socks.auth, null);
+
+  const httpAuth = proxy.toChromiumProxyConfig({
+    mode: 'custom',
+    scheme: 'http',
+    host: LOOPBACK,
+    port: '7890',
+    username: 'bob',
+    password: 'pw1',
+    bypass: '',
+  });
+  assert.deepEqual(httpAuth.auth, {username: 'bob', password: 'pw1'});
 });
 
 test('toConnectorProxyConfig resolves custom, direct, and active Windows system proxy', () => {
@@ -199,7 +230,8 @@ test('snapshotProxyEnv and applyProxyEnv update and restore environment variable
   assert.equal(env.HTTPS_PROXY, socksUrl);
   assert.equal(env.ALL_PROXY, socksUrl);
   assert.equal(env.http_proxy, socksUrl);
-  assert.ok(env.NO_PROXY.includes('*.lan'));
+  assert.ok(env.NO_PROXY.includes('.lan'));
+  assert.equal(env.NO_PROXY.includes('*.lan'), false);
   assert.equal(env.OTHER, 'keep');
 
   proxy.applyProxyEnv(env, {mode: 'direct', url: '', bypass: ''}, orig);
@@ -212,6 +244,14 @@ test('snapshotProxyEnv and applyProxyEnv update and restore environment variable
   assert.equal(env.HTTP_PROXY, makeUrl('http', 'orig.local', 8080));
   assert.equal('HTTPS_PROXY' in env, false);
   assert.equal(env.OTHER, 'keep');
+
+  const connEnv = {HTTP_PROXY: socksUrl, OTHER: 'keep'};
+  proxy.applyConnectorStartupEnv(connEnv, {mode: 'custom', url: socksUrl, bypass: '*.lan'}, orig);
+  assert.equal(connEnv.HTTP_PROXY, makeUrl('http', 'orig.local', 8080));
+  assert.equal('HTTPS_PROXY' in connEnv, false);
+  assert.equal(connEnv.GEMINI_PROXY_MODE, 'custom');
+  assert.equal(connEnv.GEMINI_PROXY_URL, socksUrl);
+  assert.ok(connEnv.GEMINI_PROXY_BYPASS.includes('*.lan'));
 });
 
 test('applyChromiumSwitches and applySessionProxy delegate to Electron APIs', async () => {

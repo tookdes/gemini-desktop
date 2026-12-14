@@ -5,44 +5,102 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
+	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 )
 
 type dynamicProxyConfig struct {
-	mode   string // "", "env", "system", "direct", "custom"
+	mode   string // "", "direct", "custom"
 	target *url.URL
 	bypass []string
 }
 
-var activeProxy atomic.Pointer[dynamicProxyConfig]
+var (
+	activeProxy atomic.Pointer[dynamicProxyConfig]
+	proxyMu     sync.Mutex
+)
+
+func dynamicProxyEqual(a, b *dynamicProxyConfig) bool {
+	var am, bm string
+	var au, bu string
+	var ab, bb []string
+	if a != nil {
+		am = a.mode
+		if a.target != nil {
+			au = a.target.String()
+		}
+		ab = a.bypass
+	}
+	if b != nil {
+		bm = b.mode
+		if b.target != nil {
+			bu = b.target.String()
+		}
+		bb = b.bypass
+	}
+	return am == bm && au == bu && slices.Equal(ab, bb)
+}
+
+func buildDynamicProxyConfig(mode, rawURL, bypass string) (*dynamicProxyConfig, error) {
+	m := strings.ToLower(strings.TrimSpace(mode))
+	switch m {
+	case "", "env", "system":
+		return &dynamicProxyConfig{mode: ""}, nil
+	case "direct":
+		return &dynamicProxyConfig{mode: "direct"}, nil
+	case "custom":
+		u, err := parseProxyURL(rawURL)
+		if err != nil {
+			return nil, err
+		}
+		return &dynamicProxyConfig{
+			mode:   "custom",
+			target: u,
+			bypass: parseBypassList(bypass),
+		}, nil
+	default:
+		return nil, fmt.Errorf("unsupported proxy mode %q", mode)
+	}
+}
+
+// InitProxyFromEnv initializes the dynamic proxy from GEMINI_PROXY_* startup
+// environment variables so startup routing matches runtime SET_PROXY routing.
+func InitProxyFromEnv() error {
+	mode := strings.TrimSpace(os.Getenv("GEMINI_PROXY_MODE"))
+	rawURL := strings.TrimSpace(os.Getenv("GEMINI_PROXY_URL"))
+	bypass := strings.TrimSpace(os.Getenv("GEMINI_PROXY_BYPASS"))
+	if mode == "" && rawURL == "" && bypass == "" {
+		return nil
+	}
+	return SetProxy(mode, rawURL, bypass)
+}
 
 // SetProxy updates the process-wide dynamic proxy used by gRPC and HTTP clients.
 // mode may be "" / "env" / "system" (use environment variables), "direct"
 // (bypass all proxies), or "custom" (route through rawURL except bypass hosts).
 func SetProxy(mode, rawURL, bypass string) error {
-	m := strings.ToLower(strings.TrimSpace(mode))
-	switch m {
-	case "", "env", "system":
-		activeProxy.Store(&dynamicProxyConfig{mode: ""})
-		return nil
-	case "direct":
-		activeProxy.Store(&dynamicProxyConfig{mode: "direct"})
-		return nil
-	case "custom":
-		u, err := parseProxyURL(rawURL)
-		if err != nil {
-			return err
-		}
-		activeProxy.Store(&dynamicProxyConfig{
-			mode:   "custom",
-			target: u,
-			bypass: parseBypassList(bypass),
-		})
-		return nil
-	default:
-		return fmt.Errorf("unsupported proxy mode %q", mode)
+	_, err := SetProxyIfChanged(mode, rawURL, bypass)
+	return err
+}
+
+// SetProxyIfChanged updates the process-wide dynamic proxy and reports whether
+// the effective proxy configuration actually changed.
+func SetProxyIfChanged(mode, rawURL, bypass string) (bool, error) {
+	next, err := buildDynamicProxyConfig(mode, rawURL, bypass)
+	if err != nil {
+		return false, err
 	}
+	proxyMu.Lock()
+	defer proxyMu.Unlock()
+	prev := activeProxy.Load()
+	if dynamicProxyEqual(prev, next) {
+		return false, nil
+	}
+	activeProxy.Store(next)
+	return true, nil
 }
 
 // ProxyFunc implements http.Transport.Proxy using the latest SetProxy config,

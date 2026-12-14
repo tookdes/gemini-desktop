@@ -17,8 +17,10 @@ let consentSet=new Set();
 const userDisconnected=new Set();
 const hashCache=new Map();
 const trackedSessions=new Set();
+const TEST_PROXY_URL='https://www.googleapis.com/generate_204';
 let originalProxyEnv={};
 let currentProxy=proxyMod.defaultProxyConfig();
+let bootConnectorProxy=null;
 let tempTestProxyAuth=null;
 let manager, tray, host, pendingTab, granted='', registration='waiting';
 let activeTurns = 0, postTurnTimer = null, turnWatchdog = null, syncThrottlingState = () => {};
@@ -62,7 +64,7 @@ function notify(status){
 function spawn(file,sha){
   if(!verifyHashSync(file,sha))throw Error('Enhanced Tasks integrity check failed. Rebuild the preview.');
   const sysProxy=proxyMod.readWindowsSystemProxy();
-  const childEnv=proxyMod.applyProxyEnv({...process.env},proxyMod.toConnectorProxyConfig(currentProxy,sysProxy),originalProxyEnv);
+  const childEnv=proxyMod.applyConnectorStartupEnv({...process.env},proxyMod.toConnectorProxyConfig(currentProxy,sysProxy),originalProxyEnv);
   const child=require('node:child_process').spawn(file,['--stdio'],{stdio:['pipe','pipe','pipe'],windowsHide:true,env:childEnv});
   child.stdin.on('error',()=>{});
   if(child.stderr){
@@ -103,15 +105,25 @@ function boot() {
   originalProxyEnv=proxyMod.snapshotProxyEnv(process.env);
   currentProxy=proxyMod.loadProxyConfig(base);
   const sysProxy=proxyMod.readWindowsSystemProxy();
-  proxyMod.applyProxyEnv(process.env,proxyMod.toConnectorProxyConfig(currentProxy,sysProxy),originalProxyEnv);
+  bootConnectorProxy=proxyMod.toConnectorProxyConfig(currentProxy,sysProxy);
+  proxyMod.applyProxyEnv(process.env,bootConnectorProxy,originalProxyEnv);
   proxyMod.applyChromiumSwitches(app,currentProxy);
   app.on('session-created',sess=>{
     trackedSessions.add(sess);
     void proxyMod.applySessionProxy(sess,currentProxy);
   });
-  app.on('login',(event,_wc,_details,authInfo,callback)=>{
+  app.on('login',(event,wc,details,authInfo,callback)=>{
     if(!authInfo?.isProxy)return;
-    const auth=tempTestProxyAuth || proxyMod.toChromiumProxyConfig(currentProxy).auth;
+    const isTestReq=!wc && details?.url===TEST_PROXY_URL;
+    if(isTestReq){
+      if(tempTestProxyAuth && !tempTestProxyAuth.used && tempTestProxyAuth.username){
+        tempTestProxyAuth.used=true;
+        event.preventDefault();
+        callback(tempTestProxyAuth.username,tempTestProxyAuth.password||'');
+      }
+      return;
+    }
+    const auth=proxyMod.toChromiumProxyConfig(currentProxy).auth;
     if(auth && auth.username){
       event.preventDefault();
       callback(auth.username,auth.password||'');
@@ -208,10 +220,14 @@ function register(ipc, authorized) {
     if(host && typeof host.setProxy==='function'){
       try{
         const r=await host.setProxy(connCfg);
-        connectorApplied=Boolean(r && r.ok!==false);
+        connectorApplied=Boolean(r && r.ok===true);
       }catch{}
     }
-    return {ok:true,config:currentProxy,systemProxy:sysProxy,connectorApplied};
+    const restartRecommended=Boolean(
+      bootConnectorProxy &&
+      (bootConnectorProxy.mode!==connCfg.mode || bootConnectorProxy.url!==connCfg.url || bootConnectorProxy.bypass!==connCfg.bypass)
+    );
+    return {ok:true,config:currentProxy,systemProxy:sysProxy,connectorApplied,restartRecommended};
   });
   ipc.handleIpc('settings:enhanced-test-proxy',async(ev,input)=>{
     if(!guard(ev)) return {ok:false,error:'unauthorized'};
@@ -222,13 +238,16 @@ function register(ipc, authorized) {
     const start=Date.now();
     const part=`temp-proxy-test-${start}-${Math.random().toString(36).slice(2,7)}`;
     const sess=electron.session.fromPartition(part,{cache:false});
-    tempTestProxyAuth=chrome.auth;
+    tempTestProxyAuth=chrome.auth ? {...chrome.auth,used:false} : null;
     try{
       await proxyMod.applySessionProxy(sess,testCfg);
+      if(typeof sess.fetch!=='function'){
+        return {ok:false,error:'Session fetch is unavailable',latencyMs:Date.now()-start};
+      }
       const controller=new AbortController();
       const timer=setTimeout(()=>controller.abort(),8000);
       try{
-        const resp=await electron.net.fetch('https://www.googleapis.com/generate_204',{session:sess,signal:controller.signal,redirect:'manual'});
+        const resp=await sess.fetch(TEST_PROXY_URL,{signal:controller.signal,redirect:'manual'});
         return {ok:resp.status>=200 && resp.status<400,status:resp.status,latencyMs:Date.now()-start};
       }finally{
         clearTimeout(timer);

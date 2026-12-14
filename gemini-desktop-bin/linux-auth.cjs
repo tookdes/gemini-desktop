@@ -266,6 +266,7 @@ function completionHtml(ok, detailOverride) {
 
 function getFetchImpl() {
   try {
+    const electron = require('electron');
     if (electron && electron.app && typeof electron.app.isReady === 'function' && electron.app.isReady() &&
         electron.net && typeof electron.net.fetch === 'function') {
       return electron.net.fetch.bind(electron.net);
