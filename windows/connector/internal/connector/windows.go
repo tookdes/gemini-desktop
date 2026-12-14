@@ -201,9 +201,10 @@ func newWindowsConnector(stateDir string, logger *log.Logger) (*windowsConnector
 	w.sessions = NewSessionManager(SessionManagerConfig{
 		Opener:        opener.Open,
 		DeviceID:      w.getDeviceID,
-		AuthState:     w.tokens.State,
-		AuthGen:       w.tokens.SetSeq,
-		OnAuthError:   w.tokens.MarkInvalid,
+		AuthState:      w.tokens.State,
+		AuthGen:        w.tokens.SetSeq,
+		OnAuthError:    w.tokens.MarkInvalid,
+		OnAuthErrorSeq: w.tokens.MarkInvalidIfSeq,
 		OnNeedToken:   w.tokens.RequestRefreshIfExpired,
 		OnSessionEnd: func(chatID string) {
 			if w.dispatcher != nil && w.dispatcher.Commands != nil {
@@ -227,6 +228,7 @@ func newWindowsConnector(stateDir string, logger *log.Logger) (*windowsConnector
 		HasDeviceID:   func() bool { return w.getDeviceID() != "" },
 		HasValidToken: w.tokens.HasValidToken,
 		AuthGen:       w.tokens.SetSeq,
+		AcctGen:       w.tokens.AcctSeq,
 		RegisterFn:    w.registerDeviceWithStatus,
 		OnRegistered: func(reason string) {
 			w.notifyStatus("registered")
@@ -238,8 +240,9 @@ func newWindowsConnector(stateDir string, logger *log.Logger) (*windowsConnector
 				}
 			}
 		},
-		OnAuthError: w.tokens.MarkInvalid,
-		OnNeedToken: w.tokens.RequestRefreshIfExpired,
+		OnAuthError:    w.tokens.MarkInvalid,
+		OnAuthErrorSeq: w.tokens.MarkInvalidIfSeq,
+		OnNeedToken:    w.tokens.RequestRefreshIfExpired,
 		Logger:      logger,
 	})
 
@@ -394,7 +397,7 @@ func newWindowsConnector(stateDir string, logger *log.Logger) (*windowsConnector
 		return nil, fmt.Errorf("windows connector: init ipc: %w", err)
 	}
 	w.ipcServer = srv
-	w.dispatcher.OnResult = srv.NotifyTool
+	w.dispatcher.OnResultDetail = srv.NotifyToolDetail
 
 	return w, nil
 }

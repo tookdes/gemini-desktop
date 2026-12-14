@@ -317,13 +317,13 @@ async function fetchUserProfile(accessToken, idToken) {
 
   if (accessToken && (!profile.gaiaId || !profile.email || !profile.profileName || !profile.profilePhotoUrl)) {
     try {
-      const resp = await fetchWithTimeout(
+      const {resp, text} = await fetchTextWithTimeout(
         OAUTH_USERINFO_ENDPOINT,
         {headers: {Authorization: `Bearer ${accessToken}`}},
         USERINFO_FETCH_TIMEOUT_MS,
       );
       if (resp.ok) {
-        const info = await resp.json();
+        const info = JSON.parse(text);
         if (info && typeof info === 'object') {
           if (!profile.gaiaId && (info.id || info.sub)) profile.gaiaId = String(info.id || info.sub);
           if (!profile.email && info.email) profile.email = String(info.email);
@@ -930,7 +930,7 @@ function refreshAccessTokenInternal(reason, {silentInit = false} = {}) {
         if (tokenStillValid) {
           const hadSigninCookies = Boolean(acct.hasSigninCookies);
           const cookiesValid = hadSigninCookies && Number(acct.signinCookiesExpirationTimeMs) > Date.now() + TOKEN_VALID_MARGIN_MS;
-          setProactiveCookieRefresh(hadSigninCookies && !cookiesValid);
+          setProactiveCookieRefresh((hadSigninCookies || proactiveCookieRefreshActive) && !cookiesValid);
           signinStatus = cookiesValid
             ? SigninStatus.SIGNIN_STATUS_SIGNED_IN
             : SigninStatus.SIGNIN_STATUS_NEEDS_COOKIE_EXCHANGE;
@@ -1130,7 +1130,7 @@ function runBrowserOAuthFlow({mode, userAlias, expectedGaiaId, loginHint, callba
             code_verifier: verifier,
             redirect_uri: redirectUri,
           });
-          resp = await fetchWithTimeout(
+          ({resp, text} = await fetchTextWithTimeout(
             OAUTH_TOKEN_ENDPOINT,
             {
               method: 'POST',
@@ -1138,8 +1138,7 @@ function runBrowserOAuthFlow({mode, userAlias, expectedGaiaId, loginHint, callba
               body: body.toString(),
             },
             TOKEN_FETCH_TIMEOUT_MS,
-          );
-          text = await resp.text();
+          ));
         } catch {
           if (settled) {
             sendHtml(res, 200, false);
@@ -1661,7 +1660,7 @@ const argoLib = {
       let result;
       try {
         const body = new URLSearchParams({refresh_token: refreshToken});
-        const resp = await fetchWithTimeout(
+        const {resp, text: rawText} = await fetchTextWithTimeout(
           COOKIE_EXCHANGE_ENDPOINT,
           {
             method: 'POST',
@@ -1673,7 +1672,6 @@ const argoLib = {
           },
           COOKIE_EXCHANGE_TIMEOUT_MS,
         );
-        const rawText = await resp.text();
         if (!resp.ok) {
           console.warn('[linux-auth] Cookie exchange HTTP failure:', resp.status);
           if (isInvalidGrantError(resp.status, rawText)) {

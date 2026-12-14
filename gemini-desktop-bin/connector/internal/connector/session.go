@@ -59,6 +59,7 @@ type SessionManager struct {
 	authState          func() (acctKey string, acctSeq uint64, valid bool)
 	authGen            func() uint64
 	onAuthError        func()
+	onAuthErrorSeq     func(uint64)
 	onNeedToken        func()
 	onSessionEnd       func(chatID string)
 	dispatcher         *tools.Dispatcher
@@ -76,6 +77,7 @@ type SessionManager struct {
 	desired       []string
 	active        map[string]*managedSession
 	failed        map[string]uint64
+	completed     map[string]uint64
 	keyGen        map[string]uint64
 	generation    uint64
 	graceTimer    *time.Timer
@@ -90,6 +92,7 @@ type SessionManagerConfig struct {
 	AuthState          func() (string, uint64, bool)
 	AuthGen            func() uint64
 	OnAuthError        func()
+	OnAuthErrorSeq     func(uint64)
 	OnNeedToken        func()
 	OnSessionEnd       func(chatID string)
 	Dispatcher         *tools.Dispatcher
@@ -139,6 +142,7 @@ func NewSessionManager(cfg SessionManagerConfig) *SessionManager {
 		authState:          cfg.AuthState,
 		authGen:            cfg.AuthGen,
 		onAuthError:        cfg.OnAuthError,
+		onAuthErrorSeq:     cfg.OnAuthErrorSeq,
 		onNeedToken:        cfg.OnNeedToken,
 		onSessionEnd:       cfg.OnSessionEnd,
 		dispatcher:         cfg.Dispatcher,
@@ -152,6 +156,7 @@ func NewSessionManager(cfg SessionManagerConfig) *SessionManager {
 		log:                logger,
 		active:             make(map[string]*managedSession),
 		failed:             make(map[string]uint64),
+		completed:          make(map[string]uint64),
 		keyGen:             make(map[string]uint64),
 	}
 }
@@ -201,6 +206,7 @@ func (sm *SessionManager) SetDesired(ctx context.Context, keys []string) {
 		for _, k := range clean {
 			sm.keyGen[k] = sm.generation
 			delete(sm.failed, k)
+			delete(sm.completed, k)
 			if sess, ok := sm.active[k]; ok {
 				sess.handoffPending = true
 			}
@@ -210,11 +216,13 @@ func (sm *SessionManager) SetDesired(ctx context.Context, keys []string) {
 			if !prevSet[k] {
 				sm.keyGen[k] = sm.generation
 				delete(sm.failed, k)
+				delete(sm.completed, k)
 			}
 		}
 		for k := range prevSet {
 			if !seen[k] {
 				delete(sm.failed, k)
+				delete(sm.completed, k)
 				delete(sm.keyGen, k)
 			}
 		}
@@ -344,6 +352,9 @@ func (sm *SessionManager) Reconcile(ctx context.Context) {
 			}
 			curGen := sm.keyGen[key]
 			if failedGen, hasFailed := sm.failed[key]; hasFailed && failedGen == curGen {
+				continue
+			}
+			if doneGen, hasDone := sm.completed[key]; hasDone && doneGen == curGen {
 				continue
 			}
 			sessCtx, cancel := context.WithCancel(ctx)
@@ -540,7 +551,7 @@ func (sm *SessionManager) runLoop(ctx context.Context, sess *managedSession, dev
 				handoff = true
 				sm.log.Printf("[connector] Session %s completed while follow-up turn is desired; handing off to new stream.", sess.key)
 			} else {
-				sm.failed[sess.key] = sess.startGen
+				sm.completed[sess.key] = sess.startGen
 			}
 			sm.mu.Unlock()
 			return
@@ -571,8 +582,12 @@ func (sm *SessionManager) runLoop(ctx context.Context, sess *managedSession, dev
 		}
 		if err != nil {
 			sm.log.Printf("[connector] Session %s stream error: %v", sess.key, err)
-			if rpc.IsAuthError(err) && sm.onAuthError != nil && (sm.authGen == nil || sm.authGen() == startGen) {
-				sm.onAuthError()
+			if rpc.IsAuthError(err) {
+				if sm.onAuthErrorSeq != nil {
+					sm.onAuthErrorSeq(startGen)
+				} else if sm.onAuthError != nil && (sm.authGen == nil || sm.authGen() == startGen) {
+					sm.onAuthError()
+				}
 			}
 		}
 		select {

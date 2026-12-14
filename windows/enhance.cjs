@@ -58,6 +58,12 @@ const BUILTIN_SCRIPTS = [
     defaultEnabled: true,
     labels: {zh: '长对话渲染加速', en: 'Long Chat Performance Boost'},
   },
+  {
+    filename: 'auto-scroll-bottom.js',
+    match: /auto[-_]?scroll[-_]?bottom/i,
+    defaultEnabled: true,
+    labels: {zh: '切换对话自动滚到底部', en: 'Auto Scroll to Latest Message'},
+  },
 ];
 
 const LABELS = {

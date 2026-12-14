@@ -15,7 +15,7 @@
 
 - **文件工具**：列出目录、按文件名/内容搜索（`GrepSearch` 自动优先使用本机 `rg` ripgrep 加速，并内置重目录/二进制扩展名跳过、20 秒超时与扫描预算保护）、读取文本与多模态文件（图片、PDF、Office、音视频）、新建与编辑文本；可开启「编辑前自动备份文件」（默认过期自动清理）。
 - **命令与 Python**：在已连接文件夹内运行命令与 Python 脚本（通过 Windows Job Object 统一清理子进程树，不弹出黑框；注意 Windows 无 OS 级进程沙箱）。
-- **MCP 与浏览器工具**：支持本地 MCP（默认配置 `%APPDATA%\Gemini Enhanced\tasks\mcp_config.json`，开启「接入 Antigravity MCP」后切换为 `%USERPROFILE%\.gemini\config\mcp_config.json`）、CDP 浏览器工具（默认关闭，自动探测 Chrome / Edge / Chromium / Brave 的 `DevToolsActivePort`）、Google Drive 下载/导出/上传与云端技能。
+- **MCP 与浏览器工具**：支持本地 MCP（默认启用「接入 Antigravity MCP」，读取 `%USERPROFILE%\.gemini\config\mcp_config.json`；在设置中关闭后切换为 `%APPDATA%\Gemini Enhanced\tasks\mcp_config.json`）、CDP 浏览器工具（默认关闭，自动探测 Chrome / Edge / Chromium / Brave 的 `DevToolsActivePort`）、Google Drive 下载/导出/上传与云端技能。
 - **路径安全限制**：仅允许普通本地目录；盘符根、用户主目录、系统目录、浏览器/凭据/应用数据目录、网络路径（UNC）、NTFS 备用数据流（ADS）、Windows 保留设备名及符号链接/联接点（Junction）均会被拦截。
 
 **诊断与自检**：运行 `EnhancedTasks.exe --doctor`（可加 `--json`）可一键检查状态目录、Python、`rg`、代理环境、MCP 配置与本地 CDP 端口。连接器轮转日志位于 `%APPDATA%\Gemini Enhanced\tasks\connector.log`，标准错误输出位于 `%APPDATA%\Gemini Enhanced\logs\connector-stderr.log`。

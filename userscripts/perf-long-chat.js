@@ -14,6 +14,7 @@ return (() => {
   const ACTIVE_CLASS = 'ge-perf-long-chat-active';
   const SETTLE_DEBOUNCE_MS = 500;
   const SETTLE_MAX_MS = 6000;
+  const SIDEBAR_SELECTOR = 'nav, aside, [role="navigation"], bard-sidenav, side-navigation-content';
 
   const CSS_TEXT = `
     html.${ACTIVE_CLASS} .conversation-container:has(~ .conversation-container ~ .conversation-container) {
@@ -62,6 +63,7 @@ return (() => {
   let pendingRouteSettle = false;
   let pendingConvKey = null;
   let sawNewContent = false;
+  let lastContentMutationAt = 0;
 
   function clearTimers() {
     if (settleTimer) {
@@ -78,6 +80,16 @@ return (() => {
     }
   }
 
+  function hasMeaningfulContent() {
+    const containers = document.querySelectorAll('.conversation-container');
+    for (let i = containers.length - 1; i >= 0; i--) {
+      const c = containers[i];
+      if ((c.textContent || '').trim().length > 0) return true;
+      if (c.querySelector('img, svg, pre, code, table, model-response, user-query')) return true;
+    }
+    return false;
+  }
+
   function findChatScroller() {
     const containers = document.querySelectorAll('.conversation-container');
     if (!containers.length) return null;
@@ -92,6 +104,15 @@ return (() => {
       el = el.parentElement;
     }
     return document.scrollingElement || null;
+  }
+
+  function isInsideChatScroller(target, scroller) {
+    if (!scroller || !target) return false;
+    if (target.nodeType === 1 && target.closest?.(SIDEBAR_SELECTOR)) return false;
+    if (scroller === document.scrollingElement || scroller === document.documentElement || scroller === document.body) {
+      return true;
+    }
+    return scroller.contains(target);
   }
 
   function activate() {
@@ -133,6 +154,10 @@ return (() => {
     pendingConvKey = convKey;
     sawNewContent = false;
     maxTimer = setTimeout(activate, SETTLE_MAX_MS);
+    // Handle DOM-before-route switches where new content mounted just before history.pushState.
+    if (Date.now() - lastContentMutationAt < 1000 && hasMeaningfulContent()) {
+      bumpSettleDebounce();
+    }
   }
 
   function bumpSettleDebounce() {
@@ -161,7 +186,7 @@ return (() => {
   function onWheel(e) {
     if ((pendingRouteSettle || pinRafId !== null) && e.deltaY < 0) {
       const scroller = findChatScroller();
-      if (!scroller || scroller.contains(e.target) || e.target === document || e.target === document.documentElement) {
+      if (isInsideChatScroller(e.target, scroller)) {
         markUserScrollUp();
       }
     }
@@ -170,7 +195,7 @@ return (() => {
   function onTouchStart(e) {
     if (pendingRouteSettle || pinRafId !== null) {
       const scroller = findChatScroller();
-      if (!scroller || scroller.contains(e.target)) {
+      if (isInsideChatScroller(e.target, scroller)) {
         markUserScrollUp();
       }
     }
@@ -207,24 +232,50 @@ return (() => {
   window.addEventListener('touchstart', onTouchStart, { passive: true });
   window.addEventListener('keydown', onKeyDown, { passive: true });
 
+  function isConversationMutation(m) {
+    if (m.type === 'characterData') {
+      return Boolean(m.target?.parentElement?.closest?.('.conversation-container'));
+    }
+    if (m.target?.nodeType === 1) {
+      if (
+        m.target.classList?.contains('conversation-container') ||
+        m.target.closest?.('.conversation-container')
+      ) {
+        return true;
+      }
+    }
+    for (const node of m.addedNodes) {
+      if (node.nodeType !== 1) continue;
+      if (
+        node.classList?.contains('conversation-container') ||
+        node.querySelector?.('.conversation-container') ||
+        node.closest?.('.conversation-container')
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   const observer = new MutationObserver((mutations) => {
     checkRoute();
-    if (!pendingRouteSettle) return;
+    let touchedConv = false;
     for (const m of mutations) {
-      for (const node of m.addedNodes) {
-        if (node.nodeType !== 1) continue;
-        if (
-          node.classList?.contains('conversation-container') ||
-          node.querySelector?.('.conversation-container')
-        ) {
-          bumpSettleDebounce();
-          return;
-        }
+      if (isConversationMutation(m)) {
+        touchedConv = true;
+        break;
+      }
+    }
+    if (!touchedConv) return;
+    if (hasMeaningfulContent()) {
+      lastContentMutationAt = Date.now();
+      if (pendingRouteSettle) {
+        bumpSettleDebounce();
       }
     }
   });
 
-  observer.observe(document.documentElement, { childList: true, subtree: true });
+  observer.observe(document.documentElement, { childList: true, subtree: true, characterData: true });
 
   // If the conversation is already mounted (e.g. script hot-reload while reading mid-page),
   // activate directly without forcing scrollTop; otherwise wait for initial content mount.

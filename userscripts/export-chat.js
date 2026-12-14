@@ -1032,7 +1032,7 @@ function normalizeMarkdown(raw) {
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
-    const fenceMatch = line.match(/^ {0,3}(`{3,}|~{3,})/);
+    const fenceMatch = line.match(/^[ \t]*(`{3,}|~{3,})/);
     if (!inFence && fenceMatch) {
       inFence = true;
       fenceChar = fenceMatch[1][0];
@@ -1043,7 +1043,7 @@ function normalizeMarkdown(raw) {
     }
     if (inFence) {
       out.push(line);
-      const closeMatch = line.match(/^ {0,3}(`{3,}|~{3,})[ \t]*$/);
+      const closeMatch = line.match(/^[ \t]*(`{3,}|~{3,})[ \t]*$/);
       if (closeMatch && closeMatch[1][0] === fenceChar && closeMatch[1].length >= fenceLen) {
         inFence = false;
         fenceChar = '';

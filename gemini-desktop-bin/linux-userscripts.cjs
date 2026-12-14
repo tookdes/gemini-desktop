@@ -893,6 +893,10 @@ function createUserscriptsManager(deps = {}) {
     const locale = resolveLocale();
     const cfg = getConfig();
     const scripts = listScripts(cfg, locale);
+    const envSafeMode = getSafeModeInfo();
+    const safeMode = (!envSafeMode.active && sessionSafeModeActive)
+      ? {active: true, source: 'session', flag: ''}
+      : envSafeMode;
     return {
       ok: true,
       locale,
@@ -906,7 +910,7 @@ function createUserscriptsManager(deps = {}) {
       enabledBuiltins: cfg.enabledBuiltins,
       dir: userscriptsDir(),
       builtinDir: builtinUserscriptsDir(),
-      safeMode: getSafeModeInfo(),
+      safeMode,
       crashGuard: {...crashGuard, scripts: [...crashGuard.scripts]},
       hasAnyEnabledScripts: hasAnyEnabledScripts(cfg),
       cdp: getCdpInfo(cfg),

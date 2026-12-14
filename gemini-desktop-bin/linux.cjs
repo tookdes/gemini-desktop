@@ -1722,7 +1722,7 @@ async function setSandboxPolicy(patch) {
   }
   const effective = getSandboxPolicy();
   try {
-    const ipcRes = await authHooks?.sendSandboxPolicy?.(effective);
+    const ipcRes = await authHooks?.sendSandboxPolicy?.(next);
     if (authHooks?.sendSandboxPolicy && (!ipcRes || ipcRes.ok === false)) {
       console.warn('[linux] SET_SANDBOX_POLICY did not apply cleanly:', ipcRes?.error || 'no reply');
     }

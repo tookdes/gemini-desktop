@@ -101,7 +101,7 @@
         if(typeof api.getPolicy!=='function')return;
         try{
           const p=await api.getPolicy();
-          if(!p){syncDependentControls();return;}
+          if(!p){policyLoaded=false;syncDependentControls();return;}
           policyLoaded=true;
           currentRestrictFiles=p.restrictFileTools!==false;
           el('ge-pol-cmd').checked=!!p.commandSandbox;
@@ -111,7 +111,7 @@
           el('ge-pol-bscripts').checked=!!p.browserScriptTools;
           el('ge-pol-mcp').checked=!!p.useAntigravityMcp;
           syncDependentControls();
-        }catch{syncDependentControls();}
+        }catch{policyLoaded=false;syncDependentControls();}
       }
       policyBox._reloadPolicy=()=>{if(!policyLoaded)void loadPolicy();};
       void loadPolicy();

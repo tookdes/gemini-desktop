@@ -72,6 +72,17 @@ func (s *Server) NotifyTool(name string, ok bool) {
 	s.enqueueEvent(map[string]any{"cmd": "FILE_TOOL", "tool": name, "ok": ok})
 }
 
+func (s *Server) NotifyToolDetail(name string, ok bool, status string, exitCode *int) {
+	evt := map[string]any{"cmd": "FILE_TOOL", "tool": name, "ok": ok}
+	if status != "" {
+		evt["status"] = status
+	}
+	if exitCode != nil {
+		evt["exitCode"] = *exitCode
+	}
+	s.enqueueEvent(evt)
+}
+
 func (s *Server) NotifyStatus(status string) {
 	if status == "registered" || status == "registration-failed" {
 		s.enqueueEvent(map[string]string{"cmd": "TASK_STATE", "status": status})

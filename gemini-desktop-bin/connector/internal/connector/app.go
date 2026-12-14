@@ -216,9 +216,10 @@ func NewApp(opts Options) (*App, error) {
 	app.sessions = NewSessionManager(SessionManagerConfig{
 		Opener:      rpcClient.ExecuteRemoteTools,
 		DeviceID:    app.getDeviceID,
-		AuthState:   app.tokens.State,
-		AuthGen:     app.tokens.SetSeq,
-		OnAuthError: app.tokens.MarkInvalid,
+		AuthState:      app.tokens.State,
+		AuthGen:        app.tokens.SetSeq,
+		OnAuthError:    app.tokens.MarkInvalid,
+		OnAuthErrorSeq: app.tokens.MarkInvalidIfSeq,
 		OnNeedToken: app.tokens.RequestRefreshIfExpired,
 		OnSessionEnd: func(chatID string) {
 			if app.dispatcher != nil && app.dispatcher.Commands != nil {
@@ -240,15 +241,17 @@ func NewApp(opts Options) (*App, error) {
 
 	app.registrar = NewDeviceRegistrar(RegistrarConfig{
 		HasDeviceID:   func() bool { return app.getDeviceID() != "" },
-		HasValidToken: app.tokens.HasValidToken,
-		AuthGen:       app.tokens.SetSeq,
-		RegisterFn:    app.registerDeviceOnce,
+		HasValidToken:  app.tokens.HasValidToken,
+		AuthGen:        app.tokens.SetSeq,
+		AcctGen:        app.tokens.AcctSeq,
+		RegisterFn:     app.registerDeviceOnce,
 		OnRegistered: func(reason string) {
 			if reason == "capabilities_changed" && sessMgr != nil {
 				sessMgr.ReconnectAll(reason)
 			}
 		},
-		OnAuthError:   app.tokens.MarkInvalid,
+		OnAuthError:    app.tokens.MarkInvalid,
+		OnAuthErrorSeq: app.tokens.MarkInvalidIfSeq,
 		OnNeedToken:   app.tokens.RequestRefreshIfExpired,
 		Logger:        logger,
 	})

@@ -145,13 +145,19 @@ def prepare(teamfood_build=False):
         teamfood() if teamfood_build else google()
     if not (OUT / 'Gemini Enhanced.exe').exists():
         electron()
-    stage_app = APP.parent / '.app-staging'
-    stage_exe = OUT / 'EnhancedTasks.exe.staging'
-    if stage_app.exists():
-        shutil.rmtree(stage_app)
-    if stage_exe.exists():
-        stage_exe.unlink()
+    stage_root = OUT / '.build-staging'
+    stage_app = stage_root / 'resources' / 'app'
+    stage_exe = stage_root / 'EnhancedTasks.exe'
+    backup_root = OUT / '.build-backup'
+    backup_app = backup_root / 'app'
+    backup_exe = backup_root / 'EnhancedTasks.exe'
+    final_exe = OUT / 'EnhancedTasks.exe'
+    if stage_root.exists():
+        shutil.rmtree(stage_root)
+    if backup_root.exists():
+        shutil.rmtree(backup_root)
     try:
+        stage_app.parent.mkdir(parents=True, exist_ok=True)
         shutil.copytree(upstream / 'app', stage_app)
         from connector_build import build_connector
         build_connector(stage_exe, test=True)
@@ -161,24 +167,42 @@ def prepare(teamfood_build=False):
         for source, dest in [('linux-userscripts.cjs', 'linux-userscripts.cjs'), ('linux-settings-userscripts.js', 'settings/linux-settings-userscripts.js')]:
             shutil.copyfile(package / source, stage_app / 'src' / dest)
         shutil.copytree(ROOT / 'userscripts', stage_app / 'userscripts', dirs_exist_ok=True)
+        # Run prepare script against stage_app so ../../EnhancedTasks.exe hashes stage_exe.
         prep = WIN / ('prepare-teamfood.cjs' if teamfood_build else 'prepare.cjs')
         subprocess.run(['node', str(prep), str(stage_app)], check=True)
-        # Commit staged outputs only after tests and patching succeed.
-        if APP.exists():
-            shutil.rmtree(APP)
-        stage_app.rename(APP)
-        stage_exe.replace(OUT / 'EnhancedTasks.exe')
+        if not stage_exe.exists() or not (stage_app / 'src' / 'windows.cjs').exists():
+            raise RuntimeError('Staged build consistency check failed')
+        # Commit both app and EnhancedTasks.exe with rollback on failure.
+        backup_root.mkdir(parents=True, exist_ok=True)
+        had_app = APP.exists()
+        had_exe = final_exe.exists()
+        try:
+            if had_app:
+                APP.rename(backup_app)
+            if had_exe:
+                final_exe.rename(backup_exe)
+            stage_app.rename(APP)
+            stage_exe.rename(final_exe)
+        except Exception:
+            if APP.exists():
+                shutil.rmtree(APP, ignore_errors=True)
+            if final_exe.exists():
+                final_exe.unlink(missing_ok=True)
+            if had_app and backup_app.exists():
+                backup_app.rename(APP)
+            if had_exe and backup_exe.exists():
+                backup_exe.rename(final_exe)
+            raise
         shutil.copyfile(upstream / 'GEMINI_BUILD_INFO.txt', OUT / 'GEMINI_BUILD_INFO.txt')
         shutil.copyfile(upstream / 'LICENSE', OUT / 'LICENSE.google')
         for name in ('Start Gemini.cmd', 'Start Gemini - Proxy.cmd', 'README.md'):
             shutil.copyfile(WIN / name, OUT / name)
         shutil.copyfile(WIN / 'Safe Mode.cmd', OUT / 'Safe Mode.cmd')
-    except Exception:
-        if stage_app.exists():
-            shutil.rmtree(stage_app, ignore_errors=True)
-        if stage_exe.exists():
-            stage_exe.unlink(missing_ok=True)
-        raise
+    finally:
+        if stage_root.exists():
+            shutil.rmtree(stage_root, ignore_errors=True)
+        if backup_root.exists():
+            shutil.rmtree(backup_root, ignore_errors=True)
 
 
 if __name__ == '__main__':

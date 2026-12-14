@@ -43,8 +43,12 @@ function activity(){
     clear(){latest=lastTool=null},
     turn(enabled){latest={enabled:enabled===true,at:Date.now()}},
     tool(msg){
-      if(typeof msg?.tool==='string' && KNOWN_TOOLS.has(msg.tool))
-        lastTool={name:msg.tool,ok:msg.ok===true,at:Date.now()};
+      if(typeof msg?.tool==='string' && KNOWN_TOOLS.has(msg.tool)){
+        const entry={name:msg.tool,ok:msg.ok===true,at:Date.now()};
+        if(typeof msg.status==='string' && msg.status) entry.status=msg.status;
+        if(typeof msg.exitCode==='number' && Number.isFinite(msg.exitCode)) entry.exitCode=msg.exitCode;
+        lastTool=entry;
+      }
     },
     state(){return {latest,lastTool}},
   };

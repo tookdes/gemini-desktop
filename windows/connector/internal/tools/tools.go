@@ -51,7 +51,8 @@ type Dispatcher struct {
 	// OnResult, when set, is invoked after every Dispatch with the canonical
 	// tool name and whether the call succeeded. The Windows main process uses it
 	// to show the most recent tool-call outcome.
-	OnResult func(name string, ok bool)
+	OnResult       func(name string, ok bool)
+	OnResultDetail func(name string, ok bool, status string, exitCode *int)
 }
 
 // Config configures a tool Dispatcher.
@@ -113,8 +114,34 @@ func IsParallelSafeTool(toolName string) bool {
 // ToolResult. It also reports the outcome to OnResult when configured.
 func (d *Dispatcher) Dispatch(ctx context.Context, execCtx ExecContext, toolName string, args map[string]any) (result ToolResult) {
 	result = d.dispatch(ctx, execCtx, toolName, args)
+	canon := canonicalToolName(toolName)
+	ok := result.Data != nil && result.Data["error"] == nil
+	var status string
+	var exitCode *int
+	if result.Data != nil {
+		if s, _ := result.Data["status"].(string); s != "" {
+			status = s
+		}
+		switch v := result.Data["exit_code"].(type) {
+		case int:
+			c := v
+			exitCode = &c
+		case int64:
+			c := int(v)
+			exitCode = &c
+		case float64:
+			c := int(v)
+			exitCode = &c
+		}
+		if exitCode != nil && *exitCode != 0 {
+			ok = false
+		}
+	}
+	if d.OnResultDetail != nil {
+		d.OnResultDetail(canon, ok, status, exitCode)
+	}
 	if d.OnResult != nil {
-		d.OnResult(canonicalToolName(toolName), result.Data != nil && result.Data["error"] == nil)
+		d.OnResult(canon, ok)
 	}
 	return result
 }
@@ -131,9 +158,9 @@ func (d *Dispatcher) dispatch(ctx context.Context, execCtx ExecContext, toolName
 	case "WriteToFile":
 		return d.handleWriteToFile(ctx, execCtx, args)
 	case "ReplaceFileContent":
-		return d.handleReplaceFileContent(execCtx, args)
+		return d.handleReplaceFileContent(ctx, execCtx, args)
 	case "MultiReplaceFileContent":
-		return d.handleMultiReplaceFileContent(execCtx, args)
+		return d.handleMultiReplaceFileContent(ctx, execCtx, args)
 	case "FindByName":
 		return d.handleFindByName(execCtx, args)
 	case "GrepSearch":
@@ -563,6 +590,7 @@ func (d *Dispatcher) handleViewFile(ctx context.Context, execCtx ExecContext, ar
 	var out strings.Builder
 	linesEmitted := 0
 	truncated := false
+	singleLineTruncated := false
 	nextStart := startLine
 	for ln := startLine; ln <= endLine && ln <= len(rawLines); ln++ {
 		formatted := fmt.Sprintf("%4d: %s\n", ln, rawLines[ln-1])
@@ -576,6 +604,7 @@ func (d *Dispatcher) handleViewFile(ctx context.Context, execCtx ExecContext, ar
 			out.WriteByte('\n')
 			linesEmitted++
 			truncated = true
+			singleLineTruncated = true
 			nextStart = ln + 1
 			break
 		}
@@ -583,7 +612,15 @@ func (d *Dispatcher) handleViewFile(ctx context.Context, execCtx ExecContext, ar
 		linesEmitted++
 	}
 	if truncated {
-		fmt.Fprintf(&out, "[...truncated: at most %d lines or %d bytes per call; continue from StartLine=%d]", maxViewLines, maxViewBytes, nextStart)
+		if singleLineTruncated {
+			if nextStart > endLine {
+				fmt.Fprintf(&out, "[...truncated: line %d exceeded %d bytes; use run_command or grep_search to inspect the rest of this line]", nextStart-1, maxViewBytes)
+			} else {
+				fmt.Fprintf(&out, "[...truncated: line %d exceeded %d bytes; continue from StartLine=%d or use run_command/grep_search for the rest of line %d]", nextStart-1, maxViewBytes, nextStart, nextStart-1)
+			}
+		} else {
+			fmt.Fprintf(&out, "[...truncated: at most %d lines or %d bytes per call; continue from StartLine=%d]", maxViewLines, maxViewBytes, nextStart)
+		}
 	}
 	return ToolResult{Data: map[string]any{"content": out.String()}}
 }
@@ -627,6 +664,9 @@ func (d *Dispatcher) handleWriteToFile(ctx context.Context, execCtx ExecContext,
 	overwrite, _ := ArgBool(args, "Overwrite", "overwrite")
 	ignoreBackup, _ := ArgBool(args, "IgnoreBackupFailure", "ignore_backup_failure")
 
+	if ctx != nil && ctx.Err() != nil {
+		return SoftError("Operation canceled: %v", ctx.Err())
+	}
 	if _, statErr := os.Stat(target); statErr == nil {
 		if !overwrite {
 			return SoftError("%s already exists. Set Overwrite to true to overwrite, or use a different path.", target)
@@ -636,6 +676,9 @@ func (d *Dispatcher) handleWriteToFile(ctx context.Context, execCtx ExecContext,
 				return SoftError("Failed to create backup: %v", berr)
 			}
 		}
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return SoftError("Operation canceled: %v", ctx.Err())
 	}
 
 	parent := filepath.Dir(target)
@@ -658,7 +701,7 @@ type editChunk struct {
 	allowMultiple bool
 }
 
-func (d *Dispatcher) handleReplaceFileContent(execCtx ExecContext, args map[string]any) ToolResult {
+func (d *Dispatcher) handleReplaceFileContent(ctx context.Context, execCtx ExecContext, args map[string]any) ToolResult {
 	rawPath, ok := ArgString(args, "TargetFile", "target_file")
 	if !ok || strings.TrimSpace(rawPath) == "" {
 		return SoftError("Missing required parameter: TargetFile")
@@ -702,10 +745,16 @@ func (d *Dispatcher) handleReplaceFileContent(execCtx ExecContext, args map[stri
 	if err != nil {
 		return SoftError("Failed to edit file: %v", err)
 	}
+	if ctx != nil && ctx.Err() != nil {
+		return SoftError("Operation canceled: %v", ctx.Err())
+	}
 	if d.Backup != nil {
 		if berr := d.Backup.SaveOriginal("replace_file_content", execCtx.AccountKey, execCtx.ChatID, target, ignoreBackup); berr != nil {
 			return SoftError("Failed to create backup: %v", berr)
 		}
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return SoftError("Operation canceled: %v", ctx.Err())
 	}
 	if err := os.WriteFile(target, encodeEditableText(updated, meta), 0o644); err != nil {
 		return SoftError("Failed to edit file: %v", err)
@@ -717,7 +766,7 @@ func (d *Dispatcher) handleReplaceFileContent(execCtx ExecContext, args map[stri
 	}}
 }
 
-func (d *Dispatcher) handleMultiReplaceFileContent(execCtx ExecContext, args map[string]any) ToolResult {
+func (d *Dispatcher) handleMultiReplaceFileContent(ctx context.Context, execCtx ExecContext, args map[string]any) ToolResult {
 	rawPath, ok := ArgString(args, "TargetFile", "target_file")
 	if !ok || strings.TrimSpace(rawPath) == "" {
 		return SoftError("Missing required parameter: TargetFile")
@@ -750,10 +799,16 @@ func (d *Dispatcher) handleMultiReplaceFileContent(execCtx ExecContext, args map
 	if err != nil {
 		return SoftError("Failed to apply multi-replace: %v", err)
 	}
+	if ctx != nil && ctx.Err() != nil {
+		return SoftError("Operation canceled: %v", ctx.Err())
+	}
 	if d.Backup != nil {
 		if berr := d.Backup.SaveOriginal("multi_replace_file_content", execCtx.AccountKey, execCtx.ChatID, target, ignoreBackup); berr != nil {
 			return SoftError("Failed to create backup: %v", berr)
 		}
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return SoftError("Operation canceled: %v", ctx.Err())
 	}
 	if err := os.WriteFile(target, encodeEditableText(updated, meta), 0o644); err != nil {
 		return SoftError("Failed to apply multi-replace: %v", err)
@@ -848,33 +903,66 @@ type textFileMeta struct {
 	useCRLF  bool
 }
 
+func decodeUTF16Strict(raw []byte, le bool, hasBOM bool) (string, error) {
+	body := raw
+	if hasBOM {
+		if len(raw) < 2 {
+			return "", fmt.Errorf("truncated UTF-16 BOM")
+		}
+		body = raw[2:]
+	}
+	if len(body)%2 != 0 {
+		return "", fmt.Errorf("invalid UTF-16 file: odd byte length")
+	}
+	units := make([]uint16, len(body)/2)
+	for i := range units {
+		if le {
+			units[i] = uint16(body[2*i]) | uint16(body[2*i+1])<<8
+		} else {
+			units[i] = uint16(body[2*i])<<8 | uint16(body[2*i+1])
+		}
+	}
+	for i := 0; i < len(units); i++ {
+		u := units[i]
+		if u >= 0xD800 && u <= 0xDBFF {
+			if i+1 >= len(units) || units[i+1] < 0xDC00 || units[i+1] > 0xDFFF {
+				return "", fmt.Errorf("invalid UTF-16 file: unpaired high surrogate")
+			}
+			i++
+		} else if u >= 0xDC00 && u <= 0xDFFF {
+			return "", fmt.Errorf("invalid UTF-16 file: unpaired low surrogate")
+		}
+	}
+	return string(utf16.Decode(units)), nil
+}
+
 func decodeEditableText(raw []byte) (string, textFileMeta, error) {
 	var meta textFileMeta
-	var decoded []byte
+	var text string
 
 	switch {
 	case len(raw) >= 2 && raw[0] == 0xFF && raw[1] == 0xFE:
 		meta.encoding = textEncodingUTF16LE
 		meta.hasBOM = true
-		d, ok := decodeUTF16(raw)
-		if !ok {
-			return "", meta, fmt.Errorf("invalid UTF-16LE file")
+		s, err := decodeUTF16Strict(raw, true, true)
+		if err != nil {
+			return "", meta, err
 		}
-		decoded = d
+		text = s
 	case len(raw) >= 2 && raw[0] == 0xFE && raw[1] == 0xFF:
 		meta.encoding = textEncodingUTF16BE
 		meta.hasBOM = true
-		d, ok := decodeUTF16(raw)
-		if !ok {
-			return "", meta, fmt.Errorf("invalid UTF-16BE file")
+		s, err := decodeUTF16Strict(raw, false, true)
+		if err != nil {
+			return "", meta, err
 		}
-		decoded = d
+		text = s
 	case len(raw) >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF:
 		meta.encoding = textEncodingUTF8
 		meta.hasBOM = true
-		decoded = raw[3:]
+		text = string(raw[3:])
 	default:
-		if d, ok := decodeUTF16(raw); ok {
+		if _, ok := decodeUTF16(raw); ok {
 			// Detect endianness of BOM-less UTF-16 by counting NULs in even vs odd positions.
 			evenNulls, oddNulls := 0, 0
 			for i := 0; i+1 < len(raw) && i < 256; i += 2 {
@@ -885,34 +973,35 @@ func decodeEditableText(raw []byte) (string, textFileMeta, error) {
 					oddNulls++
 				}
 			}
-			if evenNulls > oddNulls {
-				meta.encoding = textEncodingUTF16BE
-			} else {
+			le := evenNulls <= oddNulls
+			if le {
 				meta.encoding = textEncodingUTF16LE
+			} else {
+				meta.encoding = textEncodingUTF16BE
 			}
-			decoded = d
+			s, err := decodeUTF16Strict(raw, le, false)
+			if err != nil {
+				return "", meta, err
+			}
+			text = s
 		} else {
 			meta.encoding = textEncodingUTF8
-			decoded = raw
+			text = string(raw)
 		}
 	}
 
-	if isBinaryData(decoded) {
+	if isBinaryData([]byte(text)) {
 		return "", meta, fmt.Errorf("cannot edit binary or non-text file")
 	}
-	s := string(decoded)
-	meta.useCRLF = strings.Contains(s, "\r\n")
-	if meta.useCRLF {
-		s = strings.ReplaceAll(s, "\r\n", "\n")
+	if meta.encoding == textEncodingUTF16LE || meta.encoding == textEncodingUTF16BE {
+		if !bytes.Equal(encodeEditableText(text, meta), raw) {
+			return "", meta, fmt.Errorf("cannot losslessly edit UTF-16 file")
+		}
 	}
-	return s, meta, nil
+	return text, meta, nil
 }
 
 func encodeEditableText(text string, meta textFileMeta) []byte {
-	if meta.useCRLF {
-		text = strings.ReplaceAll(text, "\r\n", "\n")
-		text = strings.ReplaceAll(text, "\n", "\r\n")
-	}
 	switch meta.encoding {
 	case textEncodingUTF16LE:
 		units := utf16.Encode([]rune(text))
@@ -956,6 +1045,42 @@ func truncateUTF8Bytes(s string, maxBytes int) string {
 	return s[:n]
 }
 
+func normalizeWindowWithMap(sub string) (string, []int, []int) {
+	var b strings.Builder
+	b.Grow(len(sub))
+	origStarts := make([]int, 0, len(sub))
+	origEnds := make([]int, 0, len(sub))
+	for i := 0; i < len(sub); i++ {
+		if sub[i] == '\r' && i+1 < len(sub) && sub[i+1] == '\n' {
+			b.WriteByte('\n')
+			origStarts = append(origStarts, i)
+			origEnds = append(origEnds, i+2)
+			i++
+		} else {
+			b.WriteByte(sub[i])
+			origStarts = append(origStarts, i)
+			origEnds = append(origEnds, i+1)
+		}
+	}
+	return b.String(), origStarts, origEnds
+}
+
+func localSpanUsesCRLF(content string, start, end int) bool {
+	matched := content[start:end]
+	if strings.Contains(matched, "\r\n") {
+		return true
+	}
+	if strings.Contains(matched, "\n") {
+		return false
+	}
+	for i := end; i < len(content); i++ {
+		if content[i] == '\n' {
+			return i > 0 && content[i-1] == '\r'
+		}
+	}
+	return false
+}
+
 func applyEditChunks(content string, chunks []editChunk) (string, int, error) {
 	lineStarts := computeLineStarts(content)
 	totalLines := len(lineStarts)
@@ -982,25 +1107,35 @@ func applyEditChunks(content string, chunks []editChunk) (string, int, error) {
 		}
 
 		sub := content[winStart:winEnd]
-		var foundStarts []int
+		normSub, origStarts, origEnds := normalizeWindowWithMap(sub)
+		normTarget := strings.ReplaceAll(ch.target, "\r\n", "\n")
+		normRepl := strings.ReplaceAll(ch.replacement, "\r\n", "\n")
+		var foundSpans [][2]int
 		offset := 0
 		for {
-			idx := strings.Index(sub[offset:], ch.target)
+			idx := strings.Index(normSub[offset:], normTarget)
 			if idx == -1 {
 				break
 			}
-			absIdx := winStart + offset + idx
-			foundStarts = append(foundStarts, absIdx)
-			offset += idx + len(ch.target)
-			if !ch.allowMultiple && len(foundStarts) > 1 {
+			mStart := offset + idx
+			mEnd := mStart + len(normTarget)
+			absStart := winStart + origStarts[mStart]
+			absEnd := winStart + origEnds[mEnd-1]
+			foundSpans = append(foundSpans, [2]int{absStart, absEnd})
+			offset = mEnd
+			if !ch.allowMultiple && len(foundSpans) > 1 {
 				return "", 0, fmt.Errorf("TargetContent matched multiple times in chunk %d; set AllowMultiple=true or narrow StartLine/EndLine", i)
 			}
 		}
-		if len(foundStarts) == 0 {
+		if len(foundSpans) == 0 {
 			return "", 0, fmt.Errorf("TargetContent not found for chunk %d", i)
 		}
-		for _, st := range foundStarts {
-			spans = append(spans, byteSpan{start: st, end: st + len(ch.target), repl: ch.replacement})
+		for _, pair := range foundSpans {
+			repl := normRepl
+			if strings.Contains(repl, "\n") && localSpanUsesCRLF(content, pair[0], pair[1]) {
+				repl = strings.ReplaceAll(repl, "\n", "\r\n")
+			}
+			spans = append(spans, byteSpan{start: pair[0], end: pair[1], repl: repl})
 			totalReplacements++
 		}
 	}

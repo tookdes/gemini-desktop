@@ -206,11 +206,43 @@ func (ts *TokenSink) AccountKey() string {
 	return ts.accountKey
 }
 
+// AcctSeq returns the monotonic account-switch sequence number (unchanged across same-account token refreshes).
+func (ts *TokenSink) AcctSeq() uint64 {
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	return ts.acctSeq
+}
+
 // SetSeq returns the monotonic token/account mutation sequence number.
 func (ts *TokenSink) SetSeq() uint64 {
 	ts.mu.Lock()
 	defer ts.mu.Unlock()
 	return ts.setSeq
+}
+
+// MarkInvalidIfSeq atomically clears the bearer token only if setSeq still matches expectedSetSeq.
+func (ts *TokenSink) MarkInvalidIfSeq(expectedSetSeq uint64) {
+	ts.mu.Lock()
+	if ts.setSeq != expectedSetSeq {
+		ts.mu.Unlock()
+		return
+	}
+	ts.token = ""
+	ts.signedIn = false
+	now := ts.now()
+	var onReq func()
+	if now.Sub(ts.lastRequest) >= tokenRequestMinGap {
+		ts.lastRequest = now
+		onReq = ts.onTokenRequest
+	}
+	ts.setSeq++
+	close(ts.changed)
+	ts.changed = make(chan struct{})
+	ts.mu.Unlock()
+
+	if onReq != nil {
+		onReq()
+	}
 }
 
 // MarkInvalid clears the current bearer token after an UNAUTHENTICATED RPC response

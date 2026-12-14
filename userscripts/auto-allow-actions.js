@@ -769,8 +769,11 @@ function isButtonCandidate(btn) {
   return true;
 }
 
-function isClickable(btn) {
-  if (!isButtonCandidate(btn)) return false;
+function isVisibleAndEnabled(btn) {
+  if (!btn || !isElementConnected(btn)) return false;
+  if (btn.disabled || btn.getAttribute?.('aria-disabled') === 'true') return false;
+  if (btn.hidden || btn.getAttribute?.('aria-hidden') === 'true') return false;
+  if (typeof btn.closest === 'function' && btn.closest('[hidden], [aria-hidden="true"]')) return false;
 
   if (typeof window.getComputedStyle === 'function') {
     const style = window.getComputedStyle(btn);
@@ -790,6 +793,11 @@ function isClickable(btn) {
     if (rect && (rect.width < 8 || rect.height < 8)) return false;
   }
   return true;
+}
+
+function isClickable(btn) {
+  if (!isButtonCandidate(btn)) return false;
+  return isVisibleAndEnabled(btn);
 }
 
 function scoreButton(rawLabel) {
@@ -882,13 +890,14 @@ function getActionGroupContainer(btn) {
 }
 
 function triggerHumanClick(btn, label) {
-  if (!isClickable(btn)) return;
+  if (!isButtonCandidate(btn)) return;
   const originPath = location.pathname;
   clickedElements.set(btn, Date.now());
 
   trackTimeout(() => {
-    if (disposed || !config.enabled || location.pathname !== originPath || !isElementConnected(btn) || btn.disabled) return;
+    if (disposed || !config.enabled || location.pathname !== originPath || !isVisibleAndEnabled(btn)) return;
     const currentLabel = extractCleanLabel(btn);
+    if (!currentLabel || currentLabel !== label) return;
     const currentScore = scoreButton(currentLabel);
     if (currentScore <= 0 || !isSafeContext(btn, currentScore)) return;
     try {

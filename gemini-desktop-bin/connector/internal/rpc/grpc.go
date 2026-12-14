@@ -353,6 +353,9 @@ func (c *Client) Unary(ctx context.Context, method string, req, resp proto.Messa
 	if st := checkGRPCStatus(httpResp.Header, httpResp.Trailer, httpResp.StatusCode); st != nil {
 		return st
 	}
+	if !hasGRPCStatus(httpResp.Header, httpResp.Trailer) {
+		return &StatusError{Code: CodeInternal, HTTP: httpResp.StatusCode, Message: "missing grpc-status trailer"}
+	}
 	if resp != nil {
 		if err := proto.Unmarshal(frame, resp); err != nil {
 			return fmt.Errorf("rpc: unmarshal %s: %w", method, err)
@@ -380,6 +383,7 @@ type Stream[Req proto.Message, Resp any, RespPtr interface {
 	sendMu     sync.Mutex
 	closeMu    sync.Mutex
 	closed     bool
+	cancel     context.CancelFunc
 	stopCancel func() bool
 }
 
@@ -388,15 +392,18 @@ func OpenStream[Req proto.Message, Resp any, RespPtr interface {
 	*Resp
 	proto.Message
 }](ctx context.Context, c *Client, method string) (*Stream[Req, Resp, RespPtr], error) {
+	streamCtx, streamCancel := context.WithCancel(ctx)
 	pr, pw := io.Pipe()
 	u := fmt.Sprintf("%s://%s%s", c.scheme, c.host, method)
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, u, pr)
+	httpReq, err := http.NewRequestWithContext(streamCtx, http.MethodPost, u, pr)
 	if err != nil {
+		streamCancel()
 		_ = pw.Close()
 		_ = pr.Close()
 		return nil, err
 	}
-	if err := c.applyHeaders(ctx, httpReq); err != nil {
+	if err := c.applyHeaders(streamCtx, httpReq); err != nil {
+		streamCancel()
 		_ = pw.Close()
 		_ = pr.Close()
 		return nil, err
@@ -412,6 +419,7 @@ func OpenStream[Req proto.Message, Resp any, RespPtr interface {
 	st := &Stream[Req, Resp, RespPtr]{
 		pw:     pw,
 		dialCh: ch,
+		cancel: streamCancel,
 	}
 	st.closeMu.Lock()
 	st.stopCancel = context.AfterFunc(ctx, func() {
@@ -487,9 +495,14 @@ func (s *Stream[Req, Resp, RespPtr]) Close() error {
 	s.closeMu.Lock()
 	stop := s.stopCancel
 	s.stopCancel = nil
+	cancel := s.cancel
+	s.cancel = nil
 	s.closeMu.Unlock()
 	if stop != nil {
 		stop()
+	}
+	if cancel != nil {
+		cancel()
 	}
 	err := s.CloseSend()
 	s.dialOnce.Do(func() {
@@ -529,6 +542,16 @@ func (s *Stream[Req, Resp, RespPtr]) Recv() (*Resp, error) {
 		return nil, fmt.Errorf("rpc: unmarshal stream frame: %w", err)
 	}
 	return &out, nil
+}
+
+func hasGRPCStatus(header, trailer http.Header) bool {
+	if trailer != nil && strings.TrimSpace(trailer.Get("Grpc-Status")) != "" {
+		return true
+	}
+	if header != nil && strings.TrimSpace(header.Get("Grpc-Status")) != "" {
+		return true
+	}
+	return false
 }
 
 func checkGRPCStatus(header, trailer http.Header, httpStatus int) error {
