@@ -264,12 +264,22 @@ function completionHtml(ok, detailOverride) {
 
 // --- Fetch & JWT Utilities ---
 
+function getFetchImpl() {
+  try {
+    if (electron && electron.app && typeof electron.app.isReady === 'function' && electron.app.isReady() &&
+        electron.net && typeof electron.net.fetch === 'function') {
+      return electron.net.fetch.bind(electron.net);
+    }
+  } catch {}
+  return fetch;
+}
+
 async function fetchWithTimeout(url, options, timeoutMs) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   timer.unref?.();
   try {
-    return await fetch(url, {
+    return await getFetchImpl()(url, {
       ...options,
       signal: controller.signal,
     });
@@ -283,7 +293,7 @@ async function fetchTextWithTimeout(url, options, timeoutMs) {
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   timer.unref?.();
   try {
-    const resp = await fetch(url, {
+    const resp = await getFetchImpl()(url, {
       ...options,
       signal: controller.signal,
     });

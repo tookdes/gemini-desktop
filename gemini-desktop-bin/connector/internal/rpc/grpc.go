@@ -178,7 +178,7 @@ func buildHTTPClient(scheme string, tlsCfg *tls.Config) *http.Client {
 		protocols := new(http.Protocols)
 		protocols.SetHTTP2(true)
 		transport = &http.Transport{
-			Proxy:             http.ProxyFromEnvironment,
+			Proxy:             ProxyFunc,
 			TLSClientConfig:   cloned,
 			Protocols:         protocols,
 			ForceAttemptHTTP2: true,

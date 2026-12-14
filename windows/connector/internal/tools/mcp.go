@@ -1152,7 +1152,9 @@ func startHTTPMcpClient(ctx context.Context, name string, cfg McpServerConfig) (
 	} else {
 		baseTransport = &http.Transport{}
 	}
-	baseTransport.Proxy = http.ProxyFromEnvironment
+	if baseTransport.Proxy == nil {
+		baseTransport.Proxy = http.ProxyFromEnvironment
+	}
 
 	httpClient := &http.Client{
 		Transport: &headerRoundTripper{

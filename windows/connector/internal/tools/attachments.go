@@ -72,7 +72,9 @@ func NewAttachmentManager(tokens SkillTokenProvider, logger *log.Logger) *Attach
 	} else {
 		baseTransport = &http.Transport{}
 	}
-	baseTransport.Proxy = http.ProxyFromEnvironment
+	if baseTransport.Proxy == nil {
+		baseTransport.Proxy = http.ProxyFromEnvironment
+	}
 
 	m := &AttachmentManager{
 		tokens:       tokens,

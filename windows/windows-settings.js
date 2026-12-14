@@ -189,6 +189,175 @@
       render(s);
     }catch(error){window.__geLastError=String(error&&error.stack||error);}
   }
+  function setupProxyCard(){
+    if(typeof api.getProxy!=='function' || el('ge-proxy-card'))return;
+    const pane=el('pane-general');
+    if(!pane)return;
+    const card=document.createElement('section');
+    card.id='ge-proxy-card';
+    const title=document.createElement('strong');title.textContent='网络代理';
+    const desc=document.createElement('p');desc.textContent='统一配置 Electron 网页、原生登录与本机任务连接器的代理（HTTP / HTTPS / SOCKS5），保存后立即生效。';
+    const sysHint=document.createElement('small');sysHint.id='ge-proxy-sys';
+
+    const modeRow=document.createElement('div');modeRow.className='ge-proxy-row';
+    const modeLabel=document.createElement('label');modeLabel.htmlFor='ge-proxy-mode';modeLabel.textContent='代理模式';
+    const modeSel=document.createElement('select');modeSel.id='ge-proxy-mode';
+    for(const [v,t] of [['system','跟随系统代理'],['custom','自定义代理（HTTP / SOCKS5）'],['direct','直连（不使用代理）']]){
+      const o=document.createElement('option');o.value=v;o.textContent=t;modeSel.append(o);
+    }
+    modeRow.append(modeLabel,modeSel);
+
+    const customWrap=document.createElement('div');customWrap.id='ge-proxy-custom';customWrap.hidden=true;
+    const makeField=(id,labelText,type,placeholder,options)=>{
+      const box=document.createElement('div');box.className='ge-proxy-field';
+      const lbl=document.createElement('label');lbl.htmlFor=id;lbl.textContent=labelText;
+      let ctrl;
+      if(options){
+        ctrl=document.createElement('select');
+        for(const [v,t] of options){const o=document.createElement('option');o.value=v;o.textContent=t;ctrl.append(o);}
+      }else{
+        ctrl=document.createElement('input');
+        ctrl.type=type;
+        if(placeholder)ctrl.placeholder=placeholder;
+        ctrl.autocomplete='off';
+        ctrl.spellcheck=false;
+      }
+      ctrl.id=id;
+      box.append(lbl,ctrl);
+      return {box,ctrl};
+    };
+
+    const grid1=document.createElement('div');grid1.className='ge-proxy-grid';
+    const fScheme=makeField('ge-proxy-scheme','协议','select','',[['http','HTTP'],['https','HTTPS'],['socks5','SOCKS5'],['socks5h','SOCKS5H（远程 DNS）']]);
+    const fHost=makeField('ge-proxy-host','主机','text','127.0.0.1');
+    const fPort=makeField('ge-proxy-port','端口','text','7890');
+    grid1.append(fScheme.box,fHost.box,fPort.box);
+
+    const grid2=document.createElement('div');grid2.className='ge-proxy-grid ge-proxy-grid-2';
+    const fUser=makeField('ge-proxy-user','用户名（可选）','text','留空表示无需认证');
+    const fPass=makeField('ge-proxy-pass','密码（可选）','password','留空表示无需认证');
+    grid2.append(fUser.box,fPass.box);
+
+    const fBypass=makeField('ge-proxy-bypass','绕过列表（逗号分隔）','text','localhost,127.0.0.1,::1');
+    customWrap.append(grid1,grid2,fBypass.box);
+
+    const actions=document.createElement('div');actions.className='ge-proxy-actions';
+    const btnTest=document.createElement('button');btnTest.type='button';btnTest.id='ge-proxy-test';btnTest.className='btn-action btn-primary';btnTest.textContent='测试连接';
+    const btnSave=document.createElement('button');btnSave.type='button';btnSave.id='ge-proxy-save';btnSave.className='btn-action btn-primary';btnSave.textContent='保存并应用';
+    const statusEl=document.createElement('span');statusEl.id='ge-proxy-status';statusEl.setAttribute('aria-live','polite');
+    actions.append(btnTest,btnSave,statusEl);
+
+    card.append(title,desc,sysHint,modeRow,customWrap,actions);
+    const anchor=el('desc-pane-general');
+    if(anchor)anchor.after(card);else pane.prepend(card);
+
+    let proxyDirty=false;
+    let busy=false;
+    const inputs=[modeSel,fScheme.ctrl,fHost.ctrl,fPort.ctrl,fUser.ctrl,fPass.ctrl,fBypass.ctrl];
+
+    function setStatus(text,kind){
+      statusEl.textContent=text||'';
+      statusEl.dataset.state=kind||'';
+    }
+    function syncCustomVisibility(){
+      customWrap.hidden=modeSel.value!=='custom';
+    }
+    function setBusy(next){
+      busy=next;
+      btnTest.disabled=next;
+      btnSave.disabled=next;
+    }
+    function renderSystemHint(sys){
+      if(sys && sys.enabled && sys.url){
+        sysHint.textContent=`当前 Windows 系统代理：${sys.url}`;
+      }else if(sys && sys.autoConfigUrl){
+        sysHint.textContent=`当前 Windows 系统代理（PAC）：${sys.autoConfigUrl}`;
+      }else{
+        sysHint.textContent='当前未检测到启用的 Windows 系统代理（跟随系统模式将使用环境变量或直连）。';
+      }
+    }
+    function fillForm(cfg){
+      if(!cfg)return;
+      modeSel.value=['system','custom','direct'].includes(cfg.mode)?cfg.mode:'system';
+      fScheme.ctrl.value=['http','https','socks5','socks5h'].includes(cfg.scheme)?cfg.scheme:'http';
+      fHost.ctrl.value=cfg.host||'';
+      fPort.ctrl.value=cfg.port||'';
+      fUser.ctrl.value=cfg.username||'';
+      fPass.ctrl.value=cfg.password||'';
+      fBypass.ctrl.value=cfg.bypass||'localhost,127.0.0.1,::1';
+      syncCustomVisibility();
+    }
+    function collectForm(){
+      return {
+        mode:modeSel.value,
+        scheme:fScheme.ctrl.value,
+        host:fHost.ctrl.value.trim(),
+        port:fPort.ctrl.value.trim(),
+        username:fUser.ctrl.value,
+        password:fPass.ctrl.value,
+        bypass:fBypass.ctrl.value.trim(),
+      };
+    }
+
+    for(const ctrl of inputs){
+      ctrl.addEventListener('input',()=>{proxyDirty=true;});
+      ctrl.addEventListener('change',()=>{proxyDirty=true;syncCustomVisibility();});
+    }
+
+    async function loadProxy(force){
+      try{
+        const data=await api.getProxy();
+        if(!data)return;
+        renderSystemHint(data.systemProxy);
+        if(force || !proxyDirty){
+          fillForm(data);
+          proxyDirty=false;
+        }
+      }catch{}
+    }
+
+    btnTest.addEventListener('click',async event=>{
+      if(!event.isTrusted || busy || typeof api.testProxy!=='function')return;
+      setBusy(true);
+      setStatus('正在测试连接…','');
+      try{
+        const res=await api.testProxy(collectForm());
+        if(res && res.ok){
+          setStatus(`连接成功 · HTTP ${res.status} · ${res.latencyMs} ms`,'ok');
+        }else{
+          setStatus(`连接失败：${res?.error || (res?.status ? 'HTTP '+res.status : '无法连接')}`,'err');
+        }
+      }catch(err){
+        setStatus(`连接失败：${err?.message||String(err)}`,'err');
+      }finally{
+        setBusy(false);
+      }
+    });
+
+    btnSave.addEventListener('click',async event=>{
+      if(!event.isTrusted || busy || typeof api.setProxy!=='function')return;
+      setBusy(true);
+      setStatus('正在保存并应用…','');
+      try{
+        const res=await api.setProxy(collectForm());
+        if(res && res.ok){
+          proxyDirty=false;
+          fillForm(res.config);
+          renderSystemHint(res.systemProxy);
+          setStatus(res.connectorApplied?'已保存并应用（连接器已同步）':'已保存并应用','ok');
+        }else{
+          setStatus(`保存失败：${res?.error||'无效配置'}`,'err');
+        }
+      }catch(err){
+        setStatus(`保存失败：${err?.message||String(err)}`,'err');
+      }finally{
+        setBusy(false);
+      }
+    });
+
+    card._reloadProxy=()=>void loadProxy(false);
+    void loadProxy(true);
+  }
   function init(){
     const style=document.createElement('style');
     style.textContent=`
@@ -207,16 +376,37 @@
       #ge-policy .setting-item{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin:6px 0}
       #ge-policy .setting-item>p{flex-basis:100%;margin:0;font-size:12px;color:var(--text-secondary)}
       #ge-policy label{font-weight:500}#ge-policy select,#ge-policy input[type=checkbox]{accent-color:#a8c7fa}
-      @media(max-width:700px){.modal-body{min-width:0}.sidebar{max-width:152px}.tab-content{min-width:0;overflow-wrap:anywhere}}
+      #ge-proxy-card{margin:0 0 18px;padding:15px 18px;border-radius:16px;border:1px solid var(--card-border);background:var(--setting-card-bg,transparent);font-size:14px;line-height:1.55}
+      #ge-proxy-card strong{display:block;font-size:15px;font-weight:600;margin-bottom:4px}
+      #ge-proxy-card>p{margin:0 0 6px;font-size:13px;color:var(--text-secondary)}
+      #ge-proxy-sys{display:block;margin-bottom:12px;font-size:12px;color:var(--text-tertiary,var(--text-secondary))}
+      .ge-proxy-row{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:12px;flex-wrap:wrap}
+      .ge-proxy-row label,.ge-proxy-field label{font-size:13px;font-weight:500;color:var(--text-primary)}
+      #ge-proxy-card select,#ge-proxy-card input{background:var(--card-bg);color:var(--text-primary);border:1px solid var(--card-border);border-radius:8px;padding:7px 10px;font:13px var(--font-family);outline:none;user-select:text}
+      #ge-proxy-card select:focus,#ge-proxy-card input:focus{border-color:var(--primary-blue)}
+      #ge-proxy-custom{display:flex;flex-direction:column;gap:10px;margin-bottom:12px}
+      #ge-proxy-custom[hidden]{display:none}
+      .ge-proxy-grid{display:grid;grid-template-columns:160px 1fr 110px;gap:10px}
+      .ge-proxy-grid-2{grid-template-columns:1fr 1fr}
+      .ge-proxy-field{display:flex;flex-direction:column;gap:4px;min-width:0}
+      .ge-proxy-field input,.ge-proxy-field select{width:100%}
+      .ge-proxy-actions{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-top:4px}
+      #ge-proxy-save{background:var(--primary-blue);color:var(--primary-on-blue,#062e6f);border-color:transparent}
+      #ge-proxy-save:hover:not(:disabled){opacity:.9}
+      #ge-proxy-status{font-size:12px;color:var(--text-secondary)}
+      #ge-proxy-status[data-state=ok]{color:#21966b}
+      #ge-proxy-status[data-state=err]{color:var(--btn-danger-color,#d93025)}
+      @media(max-width:700px){.modal-body{min-width:0}.sidebar{max-width:152px}.tab-content{min-width:0;overflow-wrap:anywhere}.ge-proxy-grid,.ge-proxy-grid-2{grid-template-columns:1fr}}
     `;
     document.head.append(style);
     // The portable app does not install a login helper or modify the official startup entry.
     for(const id of ['toggle-open-at-login','label-full-chat-shortcut','label-minichat-shortcut','label-stc-shortcut','label-shortcut','label-disable-shortcut-in-fullscreen']){
       const row=el(id)?.closest('.setting-item');if(row)row.style.setProperty('display','none','important');
     }
+    setupProxyCard();
     api.onTasksUpdated(data=>{lastSnapshot={connectorAvailable:data.connectorAvailable,taskSandboxAvailable:data.taskSandboxAvailable,connectedFolders:Array.isArray(data.connectedFolders)?data.connectedFolders:[]};void refresh()});
     api.onEnhancedTab(tab=>{select(tab);void refresh()});
-    api.onOpened(()=>{void refresh()});
+    api.onOpened(()=>{void refresh();el('ge-proxy-card')?._reloadProxy?.();});
     let pollTimer=null;
     const stopPoll=()=>{if(pollTimer!==null){clearInterval(pollTimer);pollTimer=null;}};
     const startPoll=()=>{if(pollTimer===null && !document.hidden)pollTimer=setInterval(()=>{void refresh();},2100);};

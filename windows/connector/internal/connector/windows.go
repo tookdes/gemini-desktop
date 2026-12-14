@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
@@ -181,6 +182,12 @@ func newWindowsConnector(stateDir string, logger *log.Logger) (*windowsConnector
 		NetworkPolicy:       proto.NetworkAccessAsk,
 		Logger:              logger,
 	})
+
+	// Route stdlib HTTP clients (Drive, Skills, Attachments, Remote MCP) through
+	// the shared dynamic proxy so runtime proxy updates apply uniformly.
+	if dt, ok := http.DefaultTransport.(*http.Transport); ok {
+		dt.Proxy = rpc.ProxyFunc
+	}
 
 	// Real production gRPC endpoint; authentication is supplied by the TokenSink.
 	endpoint, err := rpc.ResolveEndpoint(rpc.EnvProd, "")
@@ -392,6 +399,24 @@ func newWindowsConnector(stateDir string, logger *log.Logger) (*windowsConnector
 				return false, err
 			}
 			return next.FileBackups, nil
+		},
+		OnSetProxy: func(mode, rawURL, bypass string) error {
+			if err := rpc.SetProxy(mode, rawURL, bypass); err != nil {
+				return err
+			}
+			if dt, ok := http.DefaultTransport.(*http.Transport); ok {
+				dt.CloseIdleConnections()
+			}
+			if w.rpcClient != nil {
+				w.rpcClient.Close()
+			}
+			if w.sessions != nil {
+				w.sessions.ReconnectAll("proxy_changed")
+			}
+			if w.registrar != nil {
+				w.registrar.TriggerImmediate("proxy_changed")
+			}
+			return nil
 		},
 		Logger: logger,
 	})

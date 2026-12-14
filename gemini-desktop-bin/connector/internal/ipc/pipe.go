@@ -43,6 +43,9 @@ type Message struct {
 	BrowserScriptTools   *bool    `json:"browser_script_tools,omitempty"`
 	UseAntigravityMcp    *bool    `json:"use_antigravity_mcp,omitempty"`
 	FileBackups          *bool    `json:"file_backups,omitempty"`
+	ProxyMode            string   `json:"proxy_mode,omitempty"`
+	ProxyURL             string   `json:"proxy_url,omitempty"`
+	ProxyBypass          string   `json:"proxy_bypass,omitempty"`
 }
 
 // FolderEntry represents a mounted folder item in REPLY.
@@ -122,6 +125,7 @@ type Hooks struct {
 	OnSetMcpPolicy     func(useAntigravityMcp *bool) (useAntigravity bool, err error)
 	BackupPolicy       func() bool
 	OnSetBackupPolicy  func(fileBackups *bool) (fileBackupsOn bool, err error)
+	OnSetProxy         func(mode, rawURL, bypass string) error
 	Logger             *log.Logger
 }
 
@@ -527,6 +531,17 @@ func (s *Server) handleMessage(msg *Message) bool {
 		s.log.Printf("[connector] Session pipe: SET_SANDBOX_POLICY -> cmd=%v files=%v browser=%v scripts=%v use_antigravity_mcp=%v file_backups=%v",
 			derefBool(rep.CommandSandbox), derefBool(rep.RestrictFileTools), derefBool(rep.BrowserTools), derefBool(rep.BrowserScriptTools), derefBool(rep.UseAntigravityMcp), derefBool(rep.FileBackups))
 		s.sendReply(rep)
+	case "SET_PROXY":
+		if s.hooks.OnSetProxy == nil {
+			s.sendReply(Reply{ID: msg.ID, OK: false, Error: "proxy updates are not available"})
+			return false
+		}
+		if err := s.hooks.OnSetProxy(msg.ProxyMode, msg.ProxyURL, msg.ProxyBypass); err != nil {
+			s.sendReply(Reply{ID: msg.ID, OK: false, Error: err.Error()})
+			return false
+		}
+		s.log.Printf("[connector] Session pipe: SET_PROXY -> mode=%q", msg.ProxyMode)
+		s.sendReply(Reply{ID: msg.ID, OK: true})
 	default:
 		s.log.Printf("[connector] Session pipe: ignoring unknown cmd %q.", msg.Cmd)
 		if msg.ID != "" {

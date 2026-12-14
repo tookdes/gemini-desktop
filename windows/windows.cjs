@@ -10,11 +10,16 @@ const logs = path.join(base, 'logs');
 const crashes = path.join(base, 'Crashpad');
 const stateDir = path.join(base,'tasks');
 const bridge=require('./task-bridge.cjs');
+const proxyMod=require('./proxy.cjs');
 const activity=bridge.activity();
 const consentFile=path.join(base,'consent.json');
 let consentSet=new Set();
 const userDisconnected=new Set();
 const hashCache=new Map();
+const trackedSessions=new Set();
+let originalProxyEnv={};
+let currentProxy=proxyMod.defaultProxyConfig();
+let tempTestProxyAuth=null;
 let manager, tray, host, pendingTab, granted='', registration='waiting';
 let activeTurns = 0, postTurnTimer = null, turnWatchdog = null, syncThrottlingState = () => {};
 function loadConsent(){
@@ -56,7 +61,9 @@ function notify(status){
 }
 function spawn(file,sha){
   if(!verifyHashSync(file,sha))throw Error('Enhanced Tasks integrity check failed. Rebuild the preview.');
-  const child=require('node:child_process').spawn(file,['--stdio'],{stdio:['pipe','pipe','pipe'],windowsHide:true});
+  const sysProxy=proxyMod.readWindowsSystemProxy();
+  const childEnv=proxyMod.applyProxyEnv({...process.env},proxyMod.toConnectorProxyConfig(currentProxy,sysProxy),originalProxyEnv);
+  const child=require('node:child_process').spawn(file,['--stdio'],{stdio:['pipe','pipe','pipe'],windowsHide:true,env:childEnv});
   child.stdin.on('error',()=>{});
   if(child.stderr){
     try{
@@ -84,10 +91,33 @@ function appendDisabledFeatures(extra) {
   } catch {}
 }
 
+async function applyProxyToAllSessions(cfg){
+  if(electron.session?.defaultSession) trackedSessions.add(electron.session.defaultSession);
+  await Promise.all([...trackedSessions].map(s=>proxyMod.applySessionProxy(s,cfg)));
+}
+
 function boot() {
   fs.mkdirSync(logs, {recursive:true});
   fs.mkdirSync(crashes, {recursive:true});
   loadConsent();
+  originalProxyEnv=proxyMod.snapshotProxyEnv(process.env);
+  currentProxy=proxyMod.loadProxyConfig(base);
+  const sysProxy=proxyMod.readWindowsSystemProxy();
+  proxyMod.applyProxyEnv(process.env,proxyMod.toConnectorProxyConfig(currentProxy,sysProxy),originalProxyEnv);
+  proxyMod.applyChromiumSwitches(app,currentProxy);
+  app.on('session-created',sess=>{
+    trackedSessions.add(sess);
+    void proxyMod.applySessionProxy(sess,currentProxy);
+  });
+  app.on('login',(event,_wc,_details,authInfo,callback)=>{
+    if(!authInfo?.isProxy)return;
+    const auth=tempTestProxyAuth || proxyMod.toChromiumProxyConfig(currentProxy).auth;
+    if(auth && auth.username){
+      event.preventDefault();
+      callback(auth.username,auth.password||'');
+    }
+  });
+  app.whenReady().then(()=>applyProxyToAllSessions(currentProxy)).catch(()=>{});
   app.setPath('userData',base);
   app.setPath('sessionData',base);
   app.setPath('crashDumps',crashes);
@@ -160,6 +190,55 @@ function register(ipc, authorized) {
     if(Object.keys(patchObj).length===0) return false;
     const res=await host.setPolicy(patchObj);
     return !!res;
+  });
+  ipc.handleIpc('settings:enhanced-get-proxy',ev=>{
+    if(!guard(ev)) return null;
+    return {...currentProxy, systemProxy: proxyMod.readWindowsSystemProxy()};
+  });
+  ipc.handleIpc('settings:enhanced-set-proxy',async(ev,input)=>{
+    if(!guard(ev)||!input||typeof input!=='object') return {ok:false,error:'invalid'};
+    const saved=proxyMod.saveProxyConfig(base,input);
+    if(!saved.ok) return saved;
+    currentProxy=saved.config;
+    const sysProxy=proxyMod.readWindowsSystemProxy();
+    const connCfg=proxyMod.toConnectorProxyConfig(currentProxy,sysProxy);
+    proxyMod.applyProxyEnv(process.env,connCfg,originalProxyEnv);
+    await applyProxyToAllSessions(currentProxy);
+    let connectorApplied=false;
+    if(host && typeof host.setProxy==='function'){
+      try{
+        const r=await host.setProxy(connCfg);
+        connectorApplied=Boolean(r && r.ok!==false);
+      }catch{}
+    }
+    return {ok:true,config:currentProxy,systemProxy:sysProxy,connectorApplied};
+  });
+  ipc.handleIpc('settings:enhanced-test-proxy',async(ev,input)=>{
+    if(!guard(ev)) return {ok:false,error:'unauthorized'};
+    const norm=proxyMod.normalizeProxyConfig(input && typeof input==='object' ? input : currentProxy);
+    if(!norm.ok) return {ok:false,error:norm.error};
+    const testCfg=norm.config;
+    const chrome=proxyMod.toChromiumProxyConfig(testCfg);
+    const start=Date.now();
+    const part=`temp-proxy-test-${start}-${Math.random().toString(36).slice(2,7)}`;
+    const sess=electron.session.fromPartition(part,{cache:false});
+    tempTestProxyAuth=chrome.auth;
+    try{
+      await proxyMod.applySessionProxy(sess,testCfg);
+      const controller=new AbortController();
+      const timer=setTimeout(()=>controller.abort(),8000);
+      try{
+        const resp=await electron.net.fetch('https://www.googleapis.com/generate_204',{session:sess,signal:controller.signal,redirect:'manual'});
+        return {ok:resp.status>=200 && resp.status<400,status:resp.status,latencyMs:Date.now()-start};
+      }finally{
+        clearTimeout(timer);
+      }
+    }catch(err){
+      return {ok:false,error:err?.message||String(err),latencyMs:Date.now()-start};
+    }finally{
+      tempTestProxyAuth=null;
+      try{await sess.closeAllConnections?.();}catch{}
+    }
   });
   ipc.handleIpc('settings:enhanced-attach',async(ev,folder)=>{
     if(!guard(ev)||!host)return null;
