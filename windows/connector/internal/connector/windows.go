@@ -196,8 +196,14 @@ func newWindowsConnector(stateDir string, logger *log.Logger) (*windowsConnector
 	}
 	w.rpcClient = rpcClient
 
+	opener := newWindowsStreamOpener(rpcClient.ExecuteRemoteTools, rpcClient.Close, func() {
+		if w.registrar != nil {
+			w.registrar.Trigger("stream_retry")
+		}
+	}, logger)
+
 	w.sessions = NewSessionManager(SessionManagerConfig{
-		Opener:        rpcClient.ExecuteRemoteTools,
+		Opener:        opener.Open,
 		DeviceID:      w.getDeviceID,
 		AuthState:     w.tokens.State,
 		OnAuthError:   w.tokens.MarkInvalid,
@@ -508,7 +514,68 @@ func (w *windowsConnector) registerDeviceOnce(ctx context.Context) error {
 		time.Now(),
 	)
 	_, err := w.rpcClient.RegisterDevice(ctx, req)
+	if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) && !rpc.IsAuthError(err) {
+		w.rpcClient.Close()
+	}
 	return err
+}
+
+// windowsStreamOpener wraps an rpc StreamOpener so that stream retries on the
+// same session context (and direct non-auth transport errors) reset the
+// underlying HTTP/2 transport. Without this, long-lived connections that go
+// half-open or are dropped by a proxy/NAT can leave retries stuck on a stale
+// HTTP/2 connection pool.
+type windowsStreamOpener struct {
+	open     StreamOpener
+	reset    func()
+	onRetry  func()
+	log      *log.Logger
+	mu       sync.Mutex
+	attempts map[context.Context]int
+}
+
+func newWindowsStreamOpener(open StreamOpener, reset func(), onRetry func(), logger *log.Logger) *windowsStreamOpener {
+	return &windowsStreamOpener{
+		open:     open,
+		reset:    reset,
+		onRetry:  onRetry,
+		log:      logger,
+		attempts: make(map[context.Context]int),
+	}
+}
+
+func (o *windowsStreamOpener) Open(ctx context.Context) (*rpc.Stream[*proto.ExecuteRemoteToolsRequest, proto.ExecuteRemoteToolsResponse, *proto.ExecuteRemoteToolsResponse], error) {
+	o.mu.Lock()
+	o.attempts[ctx]++
+	attempt := o.attempts[ctx]
+	if attempt == 1 && ctx != nil {
+		context.AfterFunc(ctx, func() {
+			o.mu.Lock()
+			delete(o.attempts, ctx)
+			o.mu.Unlock()
+		})
+	}
+	o.mu.Unlock()
+
+	if attempt > 1 {
+		if o.log != nil {
+			o.log.Printf("[connector] Session stream retry (attempt %d); resetting HTTP/2 transport", attempt)
+		}
+		if o.reset != nil {
+			o.reset()
+		}
+		if o.onRetry != nil {
+			o.onRetry()
+		}
+	}
+
+	stream, err := o.open(ctx)
+	if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) && !rpc.IsAuthError(err) {
+		if o.reset != nil {
+			o.reset()
+		}
+	}
+	return stream, err
 }
 
 func (w *windowsConnector) notifyStatus(status string) {

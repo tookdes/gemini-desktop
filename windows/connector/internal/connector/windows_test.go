@@ -2,6 +2,10 @@
 package connector
 
 import (
+	"context"
+	"errors"
+	"io"
+	"log"
 	"net"
 	"os/exec"
 	"path/filepath"
@@ -11,6 +15,7 @@ import (
 	"time"
 
 	"gemini-connector/internal/proto"
+	"gemini-connector/internal/rpc"
 )
 
 func TestWindowsReportedCapabilities(t *testing.T) {
@@ -180,5 +185,58 @@ func TestWindowsNetworkFingerprint(t *testing.T) {
 		if !strings.Contains(fp1, want) {
 			t.Fatalf("fingerprint missing %q: %q", want, fp1)
 		}
+	}
+}
+
+func TestWindowsStreamOpenerResetsTransportOnRetryAndError(t *testing.T) {
+	var resets, retries int
+	var nextErr error
+	opener := newWindowsStreamOpener(
+		func(ctx context.Context) (*rpc.Stream[*proto.ExecuteRemoteToolsRequest, proto.ExecuteRemoteToolsResponse, *proto.ExecuteRemoteToolsResponse], error) {
+			return nil, nextErr
+		},
+		func() { resets++ },
+		func() { retries++ },
+		log.New(io.Discard, "", 0),
+	)
+
+	// First attempt succeeds: must NOT reset transport or trigger retry callback.
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	if _, err := opener.Open(ctx1); err != nil {
+		t.Fatalf("first open error = %v, want nil", err)
+	}
+	if resets != 0 || retries != 0 {
+		t.Fatalf("first open resets=%d retries=%d, want 0, 0", resets, retries)
+	}
+
+	// Retry on the SAME session context: must reset transport and trigger retry callback.
+	if _, err := opener.Open(ctx1); err != nil {
+		t.Fatalf("retry open error = %v, want nil", err)
+	}
+	if resets != 1 || retries != 1 {
+		t.Fatalf("retry open resets=%d retries=%d, want 1, 1", resets, retries)
+	}
+	cancel1()
+
+	// New session context with a direct transport error: resets once after error, no retry trigger.
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	defer cancel2()
+	nextErr = errors.New("send connect: EOF")
+	if _, err := opener.Open(ctx2); err == nil {
+		t.Fatal("expected transport error")
+	}
+	if resets != 2 || retries != 1 {
+		t.Fatalf("transport error resets=%d retries=%d, want 2, 1", resets, retries)
+	}
+
+	// New session context canceled: must NOT reset transport.
+	ctx3, cancel3 := context.WithCancel(context.Background())
+	defer cancel3()
+	nextErr = context.Canceled
+	if _, err := opener.Open(ctx3); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled err = %v, want context.Canceled", err)
+	}
+	if resets != 2 || retries != 1 {
+		t.Fatalf("canceled resets=%d retries=%d, want 2, 1", resets, retries)
 	}
 }
