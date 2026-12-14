@@ -1032,7 +1032,8 @@ function normalizeMarkdown(raw) {
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
-    const fenceMatch = line.match(/^[ \t]*(`{3,}|~{3,})/);
+    // A list item can begin with a code block: its first fence shares the marker's line.
+    const fenceMatch = line.match(/^[ \t]*(?:(?:[-+*]|\d+[.)])[ \t]+)?(`{3,}|~{3,})/);
     if (!inFence && fenceMatch) {
       inFence = true;
       fenceChar = fenceMatch[1][0];

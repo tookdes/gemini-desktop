@@ -936,6 +936,8 @@ test('bundled built-in scripts have valid metadata, i18n, and syntax', () => {
     const filenames = builtins.map(s => s.filename);
     assert.ok(filenames.includes('wide-chat.js'));
     assert.ok(filenames.includes('export-chat.js'));
+    assert.ok(filenames.includes('auto-scroll-bottom.js'));
+    assert.ok(filenames.includes('perf-long-chat.js'));
     assert.ok(filenames.includes('auto-allow-actions.js'));
 
     const messages = mgr.getState().messages;
@@ -1363,6 +1365,13 @@ test('built-in export-chat.js mounts, exports md/json/txt, copies markdown, and 
       h('message-content', {}, [
         h('div', {class: 'markdown'}, [
           h('p', {}, ['检查结果正常。']),
+          // A fence may be the first token in a numbered or nested list item.
+          h('ol', {}, [
+            h('li', {}, [h('pre', {}, [h('code', {}, ['first A\n\n\nB'])])]),
+            h('li', {}, ['nested', h('ul', {}, [
+              h('li', {}, [h('pre', {}, [h('code', {}, ['nested C\n\n\nD'])])]),
+            ])]),
+          ]),
         ]),
       ]),
     ]),
@@ -1516,6 +1525,10 @@ test('built-in export-chat.js mounts, exports md/json/txt, copies markdown, and 
   assert.equal(downloads.length, 3);
   assert.match(downloads[2].download, /\.txt$/);
   assert.match(downloads[2].content, /\[用户\]/);
+  for (const output of [md, parsedJson.messages[3].content, downloads[2].content]) {
+    assert.match(output, /first A\n\n\n +B/);
+    assert.match(output, /nested C\n\n\n +D/);
+  }
   assert.match(downloads[2].content, /\[Gemini\]/);
   assert.match(downloads[2].content, /\[思考过程\]/);
 
@@ -2076,4 +2089,111 @@ test('built-in export-chat.js skips streaming chat mutations and debounces menu 
   assert.ok(dynMenu.querySelector('#gdu-export-menu-item'), 'export menu item should be injected after debounce');
 
   wc._window.__geminiUserscripts.cleanupAll();
+});
+
+test('scroll owner follows SPA content, not script reloads, stale answers or side-panel keys', async t => {
+  const {env} = makeTempEnv(t);
+  const mgr = userscripts._createManagerForTests({env, electron: {app: {}}});
+  const auto = 'auto-scroll-bottom.js';
+  const perf = 'perf-long-chat.js';
+  const wc = makeVmWebContents('https://gemini.google.com/app/A');
+  const {document, MiniElement} = createMiniDomStub();
+  const side = document.body.appendChild(new MiniElement('aside'));
+  const box = document.body.appendChild(new MiniElement('main'));
+  const turn = box.appendChild(new MiniElement('div'));
+  turn.className = 'conversation-container';
+  turn.isConnected = true;
+  const prompt = turn.appendChild(new MiniElement('user-query'));
+  const answer = turn.appendChild(new MiniElement('model-response'));
+  prompt.textContent = 'A';
+  Object.assign(box, {
+    scrollHeight: 1200, clientHeight: 200, scrollTop: 0,
+    scrollTo({top}) { this.scrollTop = Math.min(top, this.scrollHeight - this.clientHeight); },
+  });
+
+  const events = new EventEmitter();
+  const nav = {addEventListener: events.on.bind(events), removeEventListener: events.off.bind(events)};
+  const location = {pathname: '/app/A'};
+  let mutate, frame;
+  Object.assign(wc._ctx, nav, {
+    top: wc._window, navigation: nav, document, location,
+    getComputedStyle: () => ({overflowY: 'auto'}),
+    requestAnimationFrame(cb) { frame = cb; return 1; },
+    cancelAnimationFrame() { frame = null; },
+    MutationObserver: class {
+      constructor(cb) { mutate = () => cb([{target: turn, addedNodes: []}]); }
+      observe() {}
+      disconnect() { mutate = null; }
+    },
+  });
+  const paint = () => { const cb = frame; frame = null; cb?.(); };
+  const go = id => { location.pathname = '/app/' + id; events.emit('currententrychange'); };
+  mgr.attachWebContents(wc);
+  mgr.saveConfig({enabledBuiltins: [auto, perf]});
+  t.after(() => mgr.disableAllScripts());
+  wc.emit('dom-ready');
+  await new Promise(resolve => setImmediate(resolve));
+  paint();
+  assert.equal(box.scrollTop, 1000, 'initial page load');
+  box.scrollTop = 340;
+  await mgr.reloadAll();
+  paint();
+  assert.equal(box.scrollTop, 340, 'reinjecting in the current document does not move it');
+
+  answer.textContent = 'last edit in A';
+  mutate();
+  go('B');
+  answer.textContent = 'one last token from A';
+  mutate();
+  paint();
+  assert.equal(box.scrollTop, 340);
+  events.emit('keydown', {type: 'keydown', key: 'ArrowUp', target: side});
+  prompt.textContent = 'B';
+  mutate();
+  paint();
+  assert.equal(box.scrollTop, 1000, 'reuse of the same turn, including its prompt node');
+  box.scrollHeight = 2300;
+  answer.textContent = 'more content';
+  mutate();
+  paint();
+  assert.equal(box.scrollTop, 2100);
+  box.scrollTop = 600;
+  events.emit('wheel', {type: 'wheel', deltaY: -10, target: turn});
+  mutate();
+  paint();
+  assert.equal(box.scrollTop, 600);
+
+  prompt.textContent = 'C';
+  go('C');
+  answer.textContent = 'C answer';
+  mutate();
+  paint();
+  assert.equal(box.scrollTop, 2100, 'prompt changed before pushState in the same task');
+  box.scrollTop = 600;
+  go('D');
+  answer.textContent = 'one last token from C';
+  mutate();
+  paint();
+  assert.equal(box.scrollTop, 600, 'evidence that identified C must not also identify D');
+  prompt.textContent = 'D';
+  mutate();
+  paint();
+  assert.equal(box.scrollTop, 2100);
+  prompt.textContent = 'E';
+  mutate();
+  paint();
+  go('E');
+  box.scrollHeight = 3100;
+  answer.textContent = 'E answer';
+  mutate();
+  paint();
+  assert.equal(box.scrollTop, 2900, 'reuse before pushState while still following D');
+  box.scrollTop = 600;
+  mgr.saveConfig({enabledBuiltins: [perf]});
+  await mgr.reloadAll();
+  assert.equal(events.listenerCount('currententrychange'), 0);
+  assert.equal(mutate, null);
+  go('F');
+  paint();
+  assert.equal(box.scrollTop, 600, 'performance mode alone never pins');
 });

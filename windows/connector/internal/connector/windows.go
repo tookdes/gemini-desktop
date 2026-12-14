@@ -51,21 +51,21 @@ type windowsConnector struct {
 	devMu    sync.Mutex
 	deviceID string
 
-	tokens     *TokenSink
-	folders    *tools.FolderStore
-	sandbox    *tools.Sandbox
+	tokens        *TokenSink
+	folders       *tools.FolderStore
+	sandbox       *tools.Sandbox
 	sandboxPolicy *tools.SandboxPolicyStore
-	mcp        *tools.McpManager
-	browser    *tools.BrowserManager
-	skills     *tools.SkillManager
-	attachments *tools.AttachmentManager
-	drive      *tools.DriveManager
-	dispatcher *tools.Dispatcher
-	rpcClient  *rpc.Client
-	registrar  *DeviceRegistrar
-	sessions   *SessionManager
-	monitor    *windowsMonitor
-	ipcServer  *ipc.Server
+	mcp           *tools.McpManager
+	browser       *tools.BrowserManager
+	skills        *tools.SkillManager
+	attachments   *tools.AttachmentManager
+	drive         *tools.DriveManager
+	dispatcher    *tools.Dispatcher
+	rpcClient     *rpc.Client
+	registrar     *DeviceRegistrar
+	sessions      *SessionManager
+	monitor       *windowsMonitor
+	ipcServer     *ipc.Server
 }
 
 // RunWindows builds and runs the Windows connector until ctx is canceled, the
@@ -199,13 +199,13 @@ func newWindowsConnector(stateDir string, logger *log.Logger) (*windowsConnector
 	opener := newWindowsStreamOpener(rpcClient.ExecuteRemoteTools, rpcClient.Close, nil, logger)
 
 	w.sessions = NewSessionManager(SessionManagerConfig{
-		Opener:        opener.Open,
-		DeviceID:      w.getDeviceID,
+		Opener:         opener.Open,
+		DeviceID:       w.getDeviceID,
 		AuthState:      w.tokens.State,
 		AuthGen:        w.tokens.SetSeq,
 		OnAuthError:    w.tokens.MarkInvalid,
 		OnAuthErrorSeq: w.tokens.MarkInvalidIfSeq,
-		OnNeedToken:   w.tokens.RequestRefreshIfExpired,
+		OnNeedToken:    w.tokens.RequestRefreshIfExpired,
 		OnSessionEnd: func(chatID string) {
 			if w.dispatcher != nil && w.dispatcher.Commands != nil {
 				w.dispatcher.Commands.TerminateChat(chatID)
@@ -229,7 +229,10 @@ func newWindowsConnector(stateDir string, logger *log.Logger) (*windowsConnector
 		HasValidToken: w.tokens.HasValidToken,
 		AuthGen:       w.tokens.SetSeq,
 		AcctGen:       w.tokens.AcctSeq,
-		RegisterFn:    w.registerDeviceWithStatus,
+		RegisterFn:    w.registerDeviceOnce,
+		OnRegisterFailed: func() {
+			w.notifyStatus("registration-failed")
+		},
 		OnRegistered: func(reason string) {
 			w.notifyStatus("registered")
 			if sessMgr != nil {
@@ -243,7 +246,7 @@ func newWindowsConnector(stateDir string, logger *log.Logger) (*windowsConnector
 		OnAuthError:    w.tokens.MarkInvalid,
 		OnAuthErrorSeq: w.tokens.MarkInvalidIfSeq,
 		OnNeedToken:    w.tokens.RequestRefreshIfExpired,
-		Logger:      logger,
+		Logger:         logger,
 	})
 
 	w.monitor = newWindowsMonitor(windowsMonitorConfig{
@@ -494,14 +497,6 @@ func (w *windowsConnector) close() {
 // windowsNetworkPolicy matches the Linux connector default ("ask").
 func windowsNetworkPolicy() proto.NetworkAccessPolicy {
 	return proto.NetworkAccessAsk
-}
-
-func (w *windowsConnector) registerDeviceWithStatus(ctx context.Context) error {
-	err := w.registerDeviceOnce(ctx)
-	if err != nil {
-		w.notifyStatus("registration-failed")
-	}
-	return err
 }
 
 func (w *windowsConnector) registerDeviceOnce(ctx context.Context) error {

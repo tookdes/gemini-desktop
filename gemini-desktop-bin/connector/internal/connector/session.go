@@ -10,7 +10,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -425,6 +424,13 @@ func (sm *SessionManager) isDesiredLocked(key string) bool {
 	return slices.Contains(sm.desired, key)
 }
 
+// A stream can finish during removal grace, or after a replacement has
+// started with the same key. Neither may recreate or overwrite a terminal latch.
+func (sm *SessionManager) canLatchLocked(sess *managedSession) bool {
+	gen, desired := sm.keyGen[sess.key]
+	return desired && gen == sess.startGen && sm.active[sess.key] == sess
+}
+
 func (sm *SessionManager) markEndedLocked(sess *managedSession) []string {
 	if sess.skipEnd || sess.ended {
 		return nil
@@ -550,7 +556,7 @@ func (sm *SessionManager) runLoop(ctx context.Context, sess *managedSession, dev
 				sess.skipEnd = true
 				handoff = true
 				sm.log.Printf("[connector] Session %s completed while follow-up turn is desired; handing off to new stream.", sess.key)
-			} else {
+			} else if sm.canLatchLocked(sess) {
 				sm.completed[sess.key] = sess.startGen
 			}
 			sm.mu.Unlock()
@@ -569,7 +575,9 @@ func (sm *SessionManager) runLoop(ctx context.Context, sess *managedSession, dev
 			}
 			sm.log.Printf("[connector] Session %s server reports no active session; closing.", sess.key)
 			sm.mu.Lock()
-			sm.failed[sess.key] = sess.startGen
+			if sm.canLatchLocked(sess) {
+				sm.failed[sess.key] = sess.startGen
+			}
 			sm.mu.Unlock()
 			return
 		}
@@ -609,11 +617,9 @@ func (sm *SessionManager) runSingleStream(ctx context.Context, sess *managedSess
 	}
 	defer stream.Close()
 
-	var handshakeTimedOut atomic.Bool
 	var handshakeTimer *time.Timer
 	if sm.handshakeTimeout > 0 {
 		handshakeTimer = time.AfterFunc(sm.handshakeTimeout, func() {
-			handshakeTimedOut.Store(true)
 			_ = stream.Close()
 		})
 		defer handshakeTimer.Stop()
@@ -625,26 +631,28 @@ func (sm *SessionManager) runSingleStream(ctx context.Context, sess *managedSess
 			DeviceID:          devID,
 		},
 	}); err != nil {
-		if handshakeTimedOut.Load() {
+		if handshakeTimer != nil && !handshakeTimer.Stop() {
 			return false, false, false, fmt.Errorf("handshake timeout sending connect: %w", err)
 		}
 		return false, false, false, fmt.Errorf("send connect: %w", err)
 	}
-	sm.log.Printf("[connector] Session %s connected. Waiting for tool calls...", sess.key)
+	sm.log.Printf("[connector] Session %s sent connect. Waiting for server...", sess.key)
 
-	firstFrame := true
 	for {
 		resp, err := stream.Recv()
-		if firstFrame {
-			firstFrame = false
-			if handshakeTimer != nil {
-				handshakeTimer.Stop()
+		hasCalls := err == nil && resp.ToolCall != nil && len(resp.ToolCall.FunctionCalls) > 0
+		// Empty or metadata-only frames do not establish readiness. A server
+		// may also send a tool call or completion without a separate ACK.
+		if err == nil && resp.ConnectAck == nil && !hasCalls && resp.SessionComplete == nil {
+			continue
+		}
+		if handshakeTimer != nil {
+			if !handshakeTimer.Stop() {
+				return false, connected, false, fmt.Errorf("handshake timeout waiting for server readiness")
 			}
+			handshakeTimer = nil
 		}
 		if err != nil {
-			if handshakeTimedOut.Load() {
-				return false, connected, false, fmt.Errorf("handshake timeout waiting for initial server frame")
-			}
 			if errors.Is(err, io.EOF) {
 				sm.log.Printf("[connector] Session %s server closed the stream.", sess.key)
 				return false, connected, false, nil
@@ -660,7 +668,7 @@ func (sm *SessionManager) runSingleStream(ctx context.Context, sess *managedSess
 			connected = true
 		}
 
-		if resp.ToolCall != nil && len(resp.ToolCall.FunctionCalls) > 0 {
+		if hasCalls {
 			sm.log.Printf("[connector] ToolCall received: %d call(s)", len(resp.ToolCall.FunctionCalls))
 			chatID := resp.ConversationID
 			if chatID == "" {

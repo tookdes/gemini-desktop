@@ -1700,7 +1700,7 @@ function getSandboxPolicy() {
   return policy;
 }
 
-async function setSandboxPolicy(patch) {
+async function setSandboxPolicy(patch, sendSandboxPolicy = authHooks?.sendSandboxPolicy) {
   const next = loadRawSandboxPolicy();
   if (patch && typeof patch === 'object') {
     if (typeof patch.commandSandbox === 'boolean') next.commandSandbox = patch.commandSandbox;
@@ -1722,8 +1722,10 @@ async function setSandboxPolicy(patch) {
   }
   const effective = getSandboxPolicy();
   try {
-    const ipcRes = await authHooks?.sendSandboxPolicy?.(next);
-    if (authHooks?.sendSandboxPolicy && (!ipcRes || ipcRes.ok === false)) {
+    // Both connector paths persist IPC fields. Send raw preferences, not
+    // the temporary environment overrides that the settings UI displays.
+    const ipcRes = await sendSandboxPolicy?.(next);
+    if (sendSandboxPolicy && (!ipcRes || ipcRes.ok === false)) {
       console.warn('[linux] SET_SANDBOX_POLICY did not apply cleanly:', ipcRes?.error || 'no reply');
     }
   } catch (error) {

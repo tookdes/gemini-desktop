@@ -10,302 +10,196 @@ return (() => {
   'use strict';
   if (window.top !== window) return;
 
-  const SETTLE_QUIET_MS = 700;
-  const SETTLE_MAX_MS = 4500;
-  const SIDEBAR_SELECTOR = 'nav, aside, [role="navigation"], bard-sidenav, side-navigation-content';
+  const SETTLING_CLASS = 'ge-auto-scroll-settling';
+  const SIDEBAR = 'nav, aside, [role="navigation"], bard-sidenav, side-navigation-content, conversations-list';
+  const EDITOR = 'input, textarea, select, [contenteditable="true"], [role="textbox"]';
+  const QUIET_MS = 1600;
+  const MAX_FOLLOW_MS = 8000;
+  const MAX_WAIT_MS = 30000;
+  const route = () => location.pathname.replace(/\/+$/, '') || '/';
+  const isChat = key => /^\/(u\/\d+\/)?(app|gem)\/[^/]+/.test(key);
+  const firstTurn = () => document.querySelector('.conversation-container');
+  const questionText = turn => turn?.querySelector('user-query')?.textContent;
 
-  function getConversationKey() {
-    return location.pathname.replace(/\/+$/, '') || '/';
+  let key = route();
+  let first = firstTurn();
+  let question = questionText(first);
+  let recentMount = null;
+  let pending = null;
+  let disposed = false;
+
+  // The first prompt identifies an in-place replacement better than the last answer:
+  // an answer may still be streaming while the next conversation is loading.
+  function promptOf(turn) {
+    return turn?.querySelector('user-query') || turn?.firstElementChild || turn;
   }
 
-  function isConversationRoute(pathname) {
-    return /^\/(u\/\d+\/)?(app|gem)\/[^/]+/.test(pathname);
+  // pushState can run before the observer delivers a prompt change. Compare
+  // with the last snapshot, never with the outgoing answer or generic text.
+  function updateFirst() {
+    const current = firstTurn();
+    const text = questionText(current);
+    const changed = current && (current !== first || (text && text !== question));
+    first = current;
+    question = text;
+    return changed;
   }
 
-  function isEditableTarget(target) {
-    if (!target || target.nodeType !== 1) return false;
-    if (target.isContentEditable) return true;
-    const tag = target.tagName;
-    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true;
-    return Boolean(target.closest?.('input, textarea, select, [contenteditable="true"], [role="textbox"]'));
+  function hasContent(turn) {
+    return Boolean(turn && (turn.textContent.trim() ||
+      turn.querySelector('img[src], video[src], audio[src], canvas, pre code:not(:empty)')));
   }
 
-  function hasMeaningfulContent() {
-    const containers = document.querySelectorAll('.conversation-container');
-    for (let i = containers.length - 1; i >= 0; i--) {
-      const c = containers[i];
-      if ((c.textContent || '').trim().length > 0) return true;
-      if (c.querySelector('img, svg, pre, code, table, model-response, user-query')) return true;
-    }
-    return false;
-  }
-
-  function findChatScroller() {
-    const containers = document.querySelectorAll('.conversation-container');
-    if (containers.length) {
-      let el = containers[containers.length - 1].parentElement;
-      while (el && el !== document.body && el !== document.documentElement) {
-        const overflowY = getComputedStyle(el).overflowY;
-        if (overflowY === 'auto' || overflowY === 'scroll' || overflowY === 'overlay') {
-          return el;
-        }
-        el = el.parentElement;
+  function scrollerFor(turn) {
+    for (let el = turn?.parentElement; el && el !== document.body; el = el.parentElement) {
+      if (el.scrollHeight > el.clientHeight + 4 && /^(auto|scroll|overlay)$/.test(getComputedStyle(el).overflowY)) {
+        return el;
       }
     }
-    const fallback = document.querySelector(
-      'infinite-scroller.chat-history, [data-test-id="chat-history-container"], main'
-    );
-    if (fallback) return fallback;
-    return document.scrollingElement || null;
+    return document.scrollingElement;
   }
 
-  function isInsideChatScroller(target, scroller) {
-    if (!scroller || !target) return false;
-    if (target.nodeType === 1 && target.closest?.(SIDEBAR_SELECTOR)) return false;
-    if (scroller === document.scrollingElement || scroller === document.documentElement || scroller === document.body) {
-      return true;
-    }
-    return scroller.contains(target);
+  function stop() {
+    if (!pending) return;
+    clearTimeout(pending.quiet);
+    clearTimeout(pending.max);
+    if (pending.frame != null) cancelAnimationFrame(pending.frame);
+    pending.resize?.disconnect();
+    pending = null;
+    document.documentElement.classList.remove(SETTLING_CLASS);
   }
 
-  let lastConvKey = getConversationKey();
-  let active = false;
-  let activeConvKey = null;
-  let userScrolledUp = false;
-  let lastScrollHeight = 0;
-  let quietTimer = null;
-  let maxTimer = null;
-  let rafId = null;
-  let resizeObserver = null;
-  let observedTarget = null;
-
-  function clearTimers() {
-    if (quietTimer) {
-      clearTimeout(quietTimer);
-      quietTimer = null;
-    }
-    if (maxTimer) {
-      clearTimeout(maxTimer);
-      maxTimer = null;
-    }
-    if (rafId !== null) {
-      cancelAnimationFrame(rafId);
-      rafId = null;
+  function pin(job) {
+    if (job !== pending || job.key !== route() || !job.last?.isConnected) return;
+    const el = scrollerFor(job.last);
+    if (!el || el.scrollHeight <= el.clientHeight + 4) return;
+    if (el.scrollHeight - el.clientHeight - el.scrollTop > 1) {
+      el.scrollTo({top: el.scrollHeight, behavior: 'instant'});
     }
   }
 
-  function detachResizeObserver() {
-    if (resizeObserver) {
-      resizeObserver.disconnect();
-      resizeObserver = null;
-    }
-    observedTarget = null;
+  function finish(job) {
+    if (job !== pending) return;
+    // Re-enable content-visibility before measuring the final height.
+    document.documentElement.classList.remove(SETTLING_CLASS);
+    pin(job);
+    stop();
   }
 
-  function finish() {
-    if (!active) return;
-    const convKey = activeConvKey;
-    const shouldFinalPin = !userScrolledUp && convKey === getConversationKey() && hasMeaningfulContent();
-    active = false;
-    activeConvKey = null;
-    clearTimers();
-    detachResizeObserver();
-    if (shouldFinalPin) {
-      scrollToBottomNow(convKey);
-    }
+  function schedule(job) {
+    if (job !== pending || job.frame != null) return;
+    clearTimeout(job.quiet);
+    job.quiet = setTimeout(() => finish(job), QUIET_MS);
+    job.frame = requestAnimationFrame(() => {
+      job.frame = null;
+      pin(job);
+    });
   }
 
-  function scrollToBottomNow(expectedConvKey) {
-    if (userScrolledUp || expectedConvKey !== getConversationKey()) return;
-    const scroller = findChatScroller();
-    if (!scroller || !scroller.isConnected) return;
-    if (scroller.scrollHeight <= scroller.clientHeight + 4) return;
-    try {
-      scroller.scrollTo({ top: scroller.scrollHeight, behavior: 'instant' });
-    } catch {
-      scroller.scrollTop = scroller.scrollHeight;
+  function followContent() {
+    const job = pending;
+    if (!job || !first) return;
+    if (job.previous === first) {
+      const prompt = promptOf(first);
+      if (prompt === job.prompt && prompt.textContent === job.text) return;
     }
-    lastScrollHeight = scroller.scrollHeight;
-  }
-
-  function schedulePinAndBumpQuiet() {
-    if (!active || userScrolledUp) return;
-    const convKey = activeConvKey;
-    if (convKey !== getConversationKey()) return;
-
-    const scroller = findChatScroller();
-    if (scroller && typeof ResizeObserver === 'function' && observedTarget !== scroller) {
-      detachResizeObserver();
-      observedTarget = scroller;
-      resizeObserver = new ResizeObserver(() => {
-        if (!active || userScrolledUp) return;
-        if (scroller.scrollHeight > lastScrollHeight + 2 && hasMeaningfulContent()) {
-          schedulePinAndBumpQuiet();
-        }
-      });
-      resizeObserver.observe(scroller);
-      if (scroller.firstElementChild) {
-        resizeObserver.observe(scroller.firstElementChild);
+    const turns = document.querySelectorAll('.conversation-container');
+    const last = turns[turns.length - 1];
+    if (!hasContent(first) && !hasContent(last)) return;
+    if (!job.last) {
+      // Start the bounded follow period at actual content, not at URL change:
+      // a slow first response or an empty model-response placeholder is not a mount.
+      job.previous = job.prompt = job.text = null;
+      document.documentElement.classList.add(SETTLING_CLASS);
+      clearTimeout(job.max);
+      job.max = setTimeout(() => finish(job), MAX_FOLLOW_MS);
+      if (typeof ResizeObserver === 'function') {
+        job.resize = new ResizeObserver(() => schedule(job));
       }
     }
-
-    if (rafId === null) {
-      rafId = requestAnimationFrame(() => {
-        rafId = null;
-        if (!active || userScrolledUp || convKey !== getConversationKey()) return;
-        if (hasMeaningfulContent()) {
-          scrollToBottomNow(convKey);
-        }
-      });
+    if (job.last !== last) {
+      job.last = last;
+      job.resize?.disconnect();
+      job.resize?.observe(last);
+      if (last.parentElement) job.resize?.observe(last.parentElement);
     }
-
-    if (quietTimer) clearTimeout(quietTimer);
-    quietTimer = setTimeout(finish, SETTLE_QUIET_MS);
+    schedule(job);
   }
 
-  function beginScrollForRoute(convKey) {
-    clearTimers();
-    detachResizeObserver();
-    userScrolledUp = false;
-    lastScrollHeight = 0;
-    active = true;
-    activeConvKey = convKey;
-    maxTimer = setTimeout(finish, SETTLE_MAX_MS);
-    if (hasMeaningfulContent()) {
-      schedulePinAndBumpQuiet();
-    }
-  }
-
-  function cancelForUserIntent() {
-    userScrolledUp = true;
-    active = false;
-    activeConvKey = null;
-    clearTimers();
-    detachResizeObserver();
+  function begin(ready) {
+    stop();
+    if (!isChat(key)) return;
+    const previous = ready ? null : first;
+    const prompt = promptOf(previous);
+    pending = {key, previous, prompt, text: prompt?.textContent};
+    // A failed navigation must not pin a later, unrelated edit in this document.
+    pending.max = setTimeout(stop, MAX_WAIT_MS);
+    if (ready) followContent();
   }
 
   function checkRoute() {
-    const next = getConversationKey();
-    if (next !== lastConvKey) {
-      lastConvKey = next;
-      if (isConversationRoute(next)) {
-        beginScrollForRoute(next);
-      } else {
-        active = false;
-        activeConvKey = null;
-        clearTimers();
-        detachResizeObserver();
-      }
-    }
+    const next = route();
+    if (disposed || next === key) return;
+    key = next;
+    const mounted = updateFirst() ||
+      (first && recentMount?.turn === first && Date.now() - recentMount.at < 1000);
+    recentMount = null;
+    begin(mounted);
   }
 
-  function onWheel(e) {
-    if (!active || e.deltaY >= 0) return;
-    const scroller = findChatScroller();
-    if (isInsideChatScroller(e.target, scroller)) {
-      cancelForUserIntent();
+  function onUserInput(event) {
+    if (!pending) return;
+    const target = event.target;
+    if (target?.closest?.(SIDEBAR)) return;
+    if (event.type === 'keydown') {
+      if (target?.isContentEditable || target?.closest?.(EDITOR)) return;
+      if (!['PageUp', 'ArrowUp', 'Home'].includes(event.key) &&
+          !(event.shiftKey && (event.key === ' ' || event.code === 'Space'))) return;
+    } else {
+      if (event.type === 'wheel' && event.deltaY >= 0) return;
+      const el = scrollerFor(pending.last || first);
+      if (el && el !== document.scrollingElement && !el.contains(target)) return;
     }
+    stop();
   }
 
-  function onTouchStart(e) {
-    if (!active) return;
-    const scroller = findChatScroller();
-    if (isInsideChatScroller(e.target, scroller)) {
-      cancelForUserIntent();
-    }
-  }
-
-  function onKeyDown(e) {
-    if (!active || isEditableTarget(e.target)) return;
-    const isScrollUpKey =
-      e.key === 'PageUp' ||
-      e.key === 'ArrowUp' ||
-      e.key === 'Home' ||
-      ((e.key === ' ' || e.code === 'Space') && e.shiftKey);
-    if (isScrollUpKey) {
-      cancelForUserIntent();
-    }
-  }
-
-  const origPushState = history.pushState;
-  const origReplaceState = history.replaceState;
-  history.pushState = function (...args) {
-    const ret = origPushState.apply(this, args);
-    checkRoute();
-    return ret;
-  };
-  history.replaceState = function (...args) {
-    const ret = origReplaceState.apply(this, args);
-    checkRoute();
-    return ret;
-  };
-
+  // Chromium's Navigation API covers pushState, replaceState and traversal
+  // without patching history or retaining a previous script's wrappers.
+  const navigation = window.navigation;
+  navigation?.addEventListener('currententrychange', checkRoute);
   window.addEventListener('popstate', checkRoute);
-  window.addEventListener('wheel', onWheel, { passive: true });
-  window.addEventListener('touchstart', onTouchStart, { passive: true });
-  window.addEventListener('keydown', onKeyDown, { passive: true });
+  window.addEventListener('wheel', onUserInput, {passive: true});
+  window.addEventListener('touchstart', onUserInput, {passive: true});
+  window.addEventListener('keydown', onUserInput);
 
-  const observer = new MutationObserver((mutations) => {
+  const observer = new MutationObserver(records => {
+    if (disposed) return;
     checkRoute();
-    if (!active || userScrolledUp) return;
-    for (const m of mutations) {
-      if (
-        m.target?.nodeType === 1 &&
-        (m.target.classList?.contains('conversation-container') ||
-          m.target.closest?.('.conversation-container'))
-      ) {
-        if (hasMeaningfulContent()) {
-          schedulePinAndBumpQuiet();
-        }
-        return;
-      }
-      if (m.type === 'characterData' && m.target?.parentElement?.closest?.('.conversation-container')) {
-        if (hasMeaningfulContent()) {
-          schedulePinAndBumpQuiet();
-        }
-        return;
-      }
-      for (const node of m.addedNodes) {
-        if (node.nodeType !== 1) continue;
-        if (
-          node.classList?.contains('conversation-container') ||
-          node.querySelector?.('.conversation-container') ||
-          node.closest?.('.conversation-container')
-        ) {
-          if (hasMeaningfulContent()) {
-            schedulePinAndBumpQuiet();
-          }
-          return;
-        }
-      }
-    }
+    if (!pending && first?.isConnected && !records.some(m => first.contains(m.target))) return;
+    if (updateFirst()) {
+      // A waiting route consumes its own mount. While following a mounted
+      // chat, a new turn or prompt may already belong to the next route.
+      recentMount = !pending || pending.last ? {turn: first, at: Date.now()} : null;
+    } else if (!pending || !records.some(m =>
+      (m.target.nodeType === 1 ? m.target : m.target.parentElement)?.closest('.conversation-container') ||
+      Array.from(m.addedNodes).some(node => node.nodeType === 1 &&
+        (node.matches('.conversation-container') || node.querySelector('.conversation-container')))
+    )) return;
+    followContent();
   });
+  observer.observe(document.documentElement, {childList: true, subtree: true, characterData: true});
 
-  observer.observe(document.documentElement, {
-    childList: true,
-    subtree: true,
-    characterData: true,
-  });
+  // Re-enabling a script or changing an unrelated setting is not opening a chat.
+  if (geminiUserscript.pageLoad) begin(true);
 
-  if (isConversationRoute(lastConvKey)) {
-    beginScrollForRoute(lastConvKey);
-  }
-
-  const cleanup = () => {
-    active = false;
-    activeConvKey = null;
-    clearTimers();
-    detachResizeObserver();
+  return () => {
+    disposed = true;
+    stop();
     observer.disconnect();
-    history.pushState = origPushState;
-    history.replaceState = origReplaceState;
+    navigation?.removeEventListener('currententrychange', checkRoute);
     window.removeEventListener('popstate', checkRoute);
-    window.removeEventListener('wheel', onWheel);
-    window.removeEventListener('touchstart', onTouchStart);
-    window.removeEventListener('keydown', onKeyDown);
+    window.removeEventListener('wheel', onUserInput);
+    window.removeEventListener('touchstart', onUserInput);
+    window.removeEventListener('keydown', onUserInput);
   };
-  if (typeof geminiUserscript !== 'undefined' && typeof geminiUserscript?.onCleanup === 'function') {
-    geminiUserscript.onCleanup(cleanup);
-  }
-  return cleanup;
 })();

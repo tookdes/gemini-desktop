@@ -93,20 +93,21 @@ func BuildRegisterDeviceRequest(
 
 // DeviceRegistrar debounces and periodically heartbeats RegisterDevice calls.
 type DeviceRegistrar struct {
-	debounce      time.Duration
-	heartbeat     time.Duration
-	retryBase     time.Duration
-	retryMax      time.Duration
-	hasDeviceID    func() bool
-	hasValidToken  func() bool
-	acctGen        func() uint64
-	authGen        func() uint64
-	registerFn     func(context.Context) error
-	onRegistered   func(reason string)
-	onAuthError    func()
-	onAuthErrorSeq func(uint64)
-	onNeedToken   func()
-	log           *log.Logger
+	debounce         time.Duration
+	heartbeat        time.Duration
+	retryBase        time.Duration
+	retryMax         time.Duration
+	hasDeviceID      func() bool
+	hasValidToken    func() bool
+	acctGen          func() uint64
+	authGen          func() uint64
+	registerFn       func(context.Context) error
+	onRegistered     func(reason string)
+	onRegisterFailed func()
+	onAuthError      func()
+	onAuthErrorSeq   func(uint64)
+	onNeedToken      func()
+	log              *log.Logger
 
 	mu            sync.Mutex
 	pending       bool
@@ -118,20 +119,21 @@ type DeviceRegistrar struct {
 
 // RegistrarConfig configures a DeviceRegistrar.
 type RegistrarConfig struct {
-	Debounce      time.Duration
-	Heartbeat     time.Duration
-	RetryBase     time.Duration
-	RetryMax      time.Duration
-	HasDeviceID    func() bool
-	HasValidToken  func() bool
-	AcctGen        func() uint64
-	AuthGen        func() uint64
-	RegisterFn     func(context.Context) error
-	OnRegistered   func(reason string)
-	OnAuthError    func()
-	OnAuthErrorSeq func(uint64)
-	OnNeedToken   func()
-	Logger        *log.Logger
+	Debounce         time.Duration
+	Heartbeat        time.Duration
+	RetryBase        time.Duration
+	RetryMax         time.Duration
+	HasDeviceID      func() bool
+	HasValidToken    func() bool
+	AcctGen          func() uint64
+	AuthGen          func() uint64
+	RegisterFn       func(context.Context) error
+	OnRegistered     func(reason string)
+	OnRegisterFailed func()
+	OnAuthError      func()
+	OnAuthErrorSeq   func(uint64)
+	OnNeedToken      func()
+	Logger           *log.Logger
 }
 
 // NewDeviceRegistrar constructs a DeviceRegistrar with 1.24.6 default timings (2s debounce, 600s heartbeat).
@@ -157,22 +159,23 @@ func NewDeviceRegistrar(cfg RegistrarConfig) *DeviceRegistrar {
 		logger = log.Default()
 	}
 	return &DeviceRegistrar{
-		debounce:      debounce,
-		heartbeat:     heartbeat,
-		retryBase:     retryBase,
-		retryMax:      retryMax,
-		hasDeviceID:    cfg.HasDeviceID,
-		hasValidToken:  cfg.HasValidToken,
-		acctGen:        cfg.AcctGen,
-		authGen:        cfg.AuthGen,
-		registerFn:     cfg.RegisterFn,
-		onRegistered:   cfg.OnRegistered,
-		onAuthError:    cfg.OnAuthError,
-		onAuthErrorSeq: cfg.OnAuthErrorSeq,
-		onNeedToken:   cfg.OnNeedToken,
-		log:           logger,
-		wakeCh:        make(chan struct{}, 1),
-		wakeNowCh:     make(chan struct{}, 1),
+		debounce:         debounce,
+		heartbeat:        heartbeat,
+		retryBase:        retryBase,
+		retryMax:         retryMax,
+		hasDeviceID:      cfg.HasDeviceID,
+		hasValidToken:    cfg.HasValidToken,
+		acctGen:          cfg.AcctGen,
+		authGen:          cfg.AuthGen,
+		registerFn:       cfg.RegisterFn,
+		onRegistered:     cfg.OnRegistered,
+		onRegisterFailed: cfg.OnRegisterFailed,
+		onAuthError:      cfg.OnAuthError,
+		onAuthErrorSeq:   cfg.OnAuthErrorSeq,
+		onNeedToken:      cfg.OnNeedToken,
+		log:              logger,
+		wakeCh:           make(chan struct{}, 1),
+		wakeNowCh:        make(chan struct{}, 1),
 	}
 }
 
@@ -319,11 +322,9 @@ func (r *DeviceRegistrar) attempt(ctx context.Context, retryDelay *time.Duration
 	callCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	err := r.registerFn(callCtx)
 	cancel()
-	staleAcct := r.acctGen != nil && r.acctGen() != startAcctGen
-	staleAuth := r.authGen != nil && r.authGen() != startAuthGen
 
 	if err == nil {
-		if staleAcct {
+		if r.acctGen != nil && r.acctGen() != startAcctGen {
 			r.log.Printf("[connector] RegisterDevice succeeded (%s) for superseded account; ignoring.", reason)
 			return
 		}
@@ -345,6 +346,12 @@ func (r *DeviceRegistrar) attempt(ctx context.Context, retryDelay *time.Duration
 		return
 	}
 	r.log.Printf("[connector] RegisterDevice failed (%s): %v", reason, err)
+	// A late failure must not replace the active account's status. Still
+	// schedule the normal retry: a same-account refresh need not trigger one.
+	staleAuth := r.authGen != nil && r.authGen() != startAuthGen
+	if r.onRegisterFailed != nil && !staleAuth && (r.acctGen == nil || r.acctGen() == startAcctGen) {
+		r.onRegisterFailed()
+	}
 	if rpc.IsAuthError(err) {
 		if r.onAuthErrorSeq != nil && r.authGen != nil {
 			r.onAuthErrorSeq(startAuthGen)

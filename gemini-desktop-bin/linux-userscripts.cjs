@@ -357,7 +357,7 @@ function parseScriptMetadata(source, filename, locale = 'en') {
   };
 }
 
-function buildScriptCode(script, surface, locale = 'en') {
+function buildScriptCode(script, surface, locale = 'en', pageLoad = false) {
   const scriptId = script.id || script.filename;
   const idLit = JSON.stringify(scriptId);
   const filenameLit = JSON.stringify(script.filename);
@@ -403,6 +403,7 @@ function buildScriptCode(script, surface, locale = 'en') {
     name: __name,
     surface: __surface,
     locale: __locale,
+    pageLoad: ${pageLoad === true},
     t: __t,
     onCleanup(fn) {
       if (typeof fn === 'function') {
@@ -1092,7 +1093,7 @@ function createUserscriptsManager(deps = {}) {
     for (const script of activeScripts) {
       if (isStale()) break;
       const errKey = script.id || script.filename;
-      const code = buildScriptCode(script, surface, locale);
+      const code = buildScriptCode(script, surface, locale, options.pageLoad);
       try {
         const res = await wc.executeJavaScript(code);
         if (res && res.ok === false) {
@@ -1144,7 +1145,7 @@ function createUserscriptsManager(deps = {}) {
     }
     if (typeof wc.on === 'function') {
       wc.on('dom-ready', () => {
-        injectIntoWebContents(wc, {forceReload: false, cleanupWhenDisabled: false}).catch(err => {
+        injectIntoWebContents(wc, {forceReload: false, cleanupWhenDisabled: false, pageLoad: true}).catch(err => {
           logger.warn('[userscripts] dom-ready injection error:', err?.message || err);
         });
       });

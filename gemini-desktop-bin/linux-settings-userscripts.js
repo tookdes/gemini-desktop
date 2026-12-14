@@ -1228,9 +1228,18 @@
     const crashGuard = state.crashGuard || {};
     if (guardBanner && guardText) {
       if (safeMode.active) {
-        guardText.textContent = safeMode.source === 'env'
-          ? msg(state, 'safe_mode_banner_env')
-          : msg(state, 'safe_mode_banner_cli').replace('$1', safeMode.flag || '--safe-mode');
+        if (safeMode.source === 'session') {
+          const banners = {
+            zh_CN: '安全模式仅在本次会话生效，所有脚本已暂停。可在聊天页右键菜单中退出安全模式。',
+            zh_TW: '安全模式僅在本次工作階段生效，所有腳本已暫停。可在聊天頁右鍵選單中退出安全模式。',
+            en: 'Safe mode has paused all scripts for this session only. Right-click the chat page to exit safe mode.',
+          };
+          guardText.textContent = banners[state.locale] || banners.en;
+        } else if (safeMode.source === 'env') {
+          guardText.textContent = msg(state, 'safe_mode_banner_env');
+        } else {
+          guardText.textContent = msg(state, 'safe_mode_banner_cli').replace('$1', safeMode.flag || '--safe-mode');
+        }
         if (guardDisableAll) {
           guardDisableAll.textContent = msg(state, 'btn_disable_all');
           guardDisableAll.style.display = state.hasAnyEnabledScripts ? '' : 'none';

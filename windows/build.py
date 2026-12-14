@@ -11,6 +11,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
 import zipfile
@@ -125,38 +126,100 @@ def teamfood():
     print('Teamfood resources ready', flush=True)
 
 
+def _runtime_ready(root):
+    # Older builds could leave a truncated runtime behind. Check the executable
+    # and key assets on both sides of electron.exe in the pinned archive.
+    files = ('Gemini Enhanced.exe', 'resources.pak', 'icudtl.dat', 'ffmpeg.dll')
+    return all(p.is_file() and p.stat().st_size for p in (root / name for name in files))
+
+
 def electron():
-    with zipfile.ZipFile(io.BytesIO(download(ELECTRON))) as archive:
-        for entry in archive.infolist():
-            if entry.filename == 'resources/default_app.asar' or entry.is_dir():
-                continue
-            dest = OUT / ('Gemini Enhanced.exe' if entry.filename == 'electron.exe' else entry.filename)
+    OUT.mkdir(parents=True, exist_ok=True)
+    exe = 'Gemini Enhanced.exe'
+    with tempfile.TemporaryDirectory(dir=OUT, prefix='.electron-') as tmp:
+        stage = Path(tmp)
+        assets = []
+        with zipfile.ZipFile(io.BytesIO(download(ELECTRON))) as archive:
+            for entry in archive.infolist():
+                if entry.filename == 'resources/default_app.asar' or entry.is_dir():
+                    continue
+                dest = stage / (exe if entry.filename == 'electron.exe' else entry.filename)
+                if stage.resolve() not in dest.resolve().parents:
+                    raise ValueError(entry.filename)
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                with archive.open(entry) as source, dest.open('wb') as target:
+                    shutil.copyfileobj(source, target)
+                if entry.filename != 'electron.exe':
+                    assets.append(dest)
+        if not _runtime_ready(stage):
+            raise ValueError('Incomplete Electron runtime')
+        # The executable is the completion marker. Publish it only after all
+        # assets have been extracted and moved successfully on the same volume.
+        for source in assets:
+            dest = OUT / source.relative_to(stage)
             if OUT.resolve() not in dest.resolve().parents:
-                raise ValueError(entry.filename)
+                raise ValueError(dest)
             dest.parent.mkdir(parents=True, exist_ok=True)
-            with archive.open(entry) as source, dest.open('wb') as target:
-                shutil.copyfileobj(source,target)
+            source.replace(dest)
+        (stage / exe).replace(OUT / exe)
     print('Electron runtime unpacked',flush=True)
+
+
+def _publish(stage_root, backup_root, outputs):
+    # Only default_app.asar is under resources/ in the pinned Electron ZIP,
+    # and electron() deliberately skips it.
+    APP.parent.mkdir(parents=True, exist_ok=True)
+    undo = []
+    try:
+        for dest in outputs:
+            if dest.exists():
+                backup = backup_root / dest.name
+                dest.rename(backup)
+                undo.append((backup, dest))
+        for dest in outputs:
+            staged = stage_root / dest.relative_to(OUT)
+            staged.rename(dest)
+            undo.append((dest, staged))
+    except BaseException as error:
+        # Never remove an output whose backup rename failed. Attempt each
+        # remaining rollback even if another file is still locked by Windows.
+        failures = []
+        for src, dest in reversed(undo):
+            try:
+                if dest.exists():
+                    raise FileExistsError(f'Cannot restore over {dest}')
+                src.rename(dest)
+            except OSError as exc:
+                failures.append(f'{src}: {exc}')
+        if failures:
+            raise RuntimeError(
+                f'Build rollback incomplete. Recover remaining files from {backup_root}: '
+                + '; '.join(failures)
+            ) from error
+        raise
 
 
 def prepare(teamfood_build=False):
     upstream = UPSTREAM_TEAMFOOD if teamfood_build else UPSTREAM_PROD
     if not (upstream / 'app' / 'src' / 'main.js').exists():
         teamfood() if teamfood_build else google()
-    if not (OUT / 'Gemini Enhanced.exe').exists():
-        electron()
     stage_root = OUT / '.build-staging'
     stage_app = stage_root / 'resources' / 'app'
     stage_exe = stage_root / 'EnhancedTasks.exe'
     backup_root = OUT / '.build-backup'
-    backup_app = backup_root / 'app'
-    backup_exe = backup_root / 'EnhancedTasks.exe'
-    final_exe = OUT / 'EnhancedTasks.exe'
-    if stage_root.exists():
-        shutil.rmtree(stage_root)
-    if backup_root.exists():
-        shutil.rmtree(backup_root)
+    # Reserve the staging area. Never erase a previous incomplete rollback.
     try:
+        backup_root.mkdir(parents=True)
+    except FileExistsError as exc:
+        raise RuntimeError(
+            f'Build in progress or incomplete. Check {backup_root} before rebuilding.'
+        ) from exc
+    published = False
+    try:
+        if not _runtime_ready(OUT):
+            electron()
+        if stage_root.exists():
+            shutil.rmtree(stage_root)
         stage_app.parent.mkdir(parents=True, exist_ok=True)
         shutil.copytree(upstream / 'app', stage_app)
         from connector_build import build_connector
@@ -170,39 +233,32 @@ def prepare(teamfood_build=False):
         # Run prepare script against stage_app so ../../EnhancedTasks.exe hashes stage_exe.
         prep = WIN / ('prepare-teamfood.cjs' if teamfood_build else 'prepare.cjs')
         subprocess.run(['node', str(prep), str(stage_app)], check=True)
-        if not stage_exe.exists() or not (stage_app / 'src' / 'windows.cjs').exists():
-            raise RuntimeError('Staged build consistency check failed')
-        # Commit both app and EnhancedTasks.exe with rollback on failure.
-        backup_root.mkdir(parents=True, exist_ok=True)
-        had_app = APP.exists()
-        had_exe = final_exe.exists()
-        try:
-            if had_app:
-                APP.rename(backup_app)
-            if had_exe:
-                final_exe.rename(backup_exe)
-            stage_app.rename(APP)
-            stage_exe.rename(final_exe)
-        except Exception:
-            if APP.exists():
-                shutil.rmtree(APP, ignore_errors=True)
-            if final_exe.exists():
-                final_exe.unlink(missing_ok=True)
-            if had_app and backup_app.exists():
-                backup_app.rename(APP)
-            if had_exe and backup_exe.exists():
-                backup_exe.rename(final_exe)
-            raise
-        shutil.copyfile(upstream / 'GEMINI_BUILD_INFO.txt', OUT / 'GEMINI_BUILD_INFO.txt')
-        shutil.copyfile(upstream / 'LICENSE', OUT / 'LICENSE.google')
-        for name in ('Start Gemini.cmd', 'Start Gemini - Proxy.cmd', 'README.md'):
-            shutil.copyfile(WIN / name, OUT / name)
-        shutil.copyfile(WIN / 'Safe Mode.cmd', OUT / 'Safe Mode.cmd')
+        digest = hashlib.sha256(stage_exe.read_bytes()).hexdigest().encode('ascii')
+        for name in ('main.js', 'windows.cjs'):
+            if digest not in (stage_app / 'src' / name).read_bytes():
+                raise RuntimeError(f'Staged EnhancedTasks.exe hash missing in {name}')
+
+        # Stage the launchers and metadata before touching any existing output.
+        extras = {
+            'GEMINI_BUILD_INFO.txt': upstream / 'GEMINI_BUILD_INFO.txt',
+            'LICENSE.google': upstream / 'LICENSE',
+        }
+        for name in ('Start Gemini.cmd', 'Start Gemini - Proxy.cmd', 'README.md', 'Safe Mode.cmd'):
+            extras[name] = WIN / name
+        for name, source in extras.items():
+            shutil.copyfile(source, stage_root / name)
+        _publish(stage_root, backup_root, [APP, OUT / stage_exe.name, *(OUT / name for name in extras)])
+        published = True
     finally:
-        if stage_root.exists():
-            shutil.rmtree(stage_root, ignore_errors=True)
-        if backup_root.exists():
+        shutil.rmtree(stage_root, ignore_errors=True)
+        if published:
             shutil.rmtree(backup_root, ignore_errors=True)
+        else:
+            # A nonempty backup is the only surviving copy after a failed restore.
+            try:
+                backup_root.rmdir()
+            except OSError:
+                pass
 
 
 if __name__ == '__main__':
