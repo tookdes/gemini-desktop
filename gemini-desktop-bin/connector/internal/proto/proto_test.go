@@ -312,3 +312,87 @@ func isValidUTF8(s string) bool {
 	}
 	return len([]rune(s)) > 0 && string([]rune(s)) == s
 }
+
+func TestListDevicesAndUnregisterDeviceRoundtrip(t *testing.T) {
+	req := &ListDevicesRequest{
+		RequestMetadata: &RequestMetadata{RequestID: "list-1"},
+		TargetSurfaces:  []TargetSurfaceType{TargetSurfaceWindows, TargetSurfaceLinux, TargetSurfaceMacOS},
+	}
+	b, err := Marshal(req)
+	if err != nil {
+		t.Fatalf("Marshal ListDevicesRequest: %v", err)
+	}
+	var decReq ListDevicesRequest
+	if err := Unmarshal(b, &decReq); err != nil {
+		t.Fatalf("Unmarshal ListDevicesRequest: %v", err)
+	}
+	if decReq.RequestMetadata == nil || decReq.RequestMetadata.RequestID != "list-1" {
+		t.Fatalf("unexpected RequestMetadata: %#v", decReq.RequestMetadata)
+	}
+	if !reflect.DeepEqual(decReq.TargetSurfaces, req.TargetSurfaces) {
+		t.Fatalf("TargetSurfaces mismatch: got %v want %v", decReq.TargetSurfaces, req.TargetSurfaces)
+	}
+
+	toolEnc := NewEncoder()
+	toolEnc.AppendBytes(2, []byte{0x0a, 0x01, 'a'})
+	toolEnc.AppendBytes(2, []byte{0x0a, 0x01, 'b'})
+	now := time.Unix(1775000000, 0).UTC()
+	resp := &ListDevicesResponse{
+		Devices: []*RegisteredDevice{
+			{
+				DeliveryToken: "tok-win-1",
+				DesktopDeviceInfo: &DesktopDeviceInfo{
+					DeviceName:          "MY-WIN-PC",
+					ConnectedFolders:    []*ConnectedFolder{{Name: `E:\Proj\gemini-desktop`}},
+					LastRegisteredTime:  TimestampFromTime(now),
+					DeviceID:            "DEV-WIN-1",
+					EnableRemoteCommand: true,
+					OsType:              DesktopOSTypeWindows,
+					Unknown:             toolEnc.Bytes(),
+				},
+			},
+		},
+	}
+	rb, err := Marshal(resp)
+	if err != nil {
+		t.Fatalf("Marshal ListDevicesResponse: %v", err)
+	}
+	var decResp ListDevicesResponse
+	if err := Unmarshal(rb, &decResp); err != nil {
+		t.Fatalf("Unmarshal ListDevicesResponse: %v", err)
+	}
+	if len(decResp.Devices) != 1 {
+		t.Fatalf("expected 1 device, got %d", len(decResp.Devices))
+	}
+	dev := decResp.Devices[0]
+	if dev.DeliveryToken != "tok-win-1" || dev.DesktopDeviceInfo == nil {
+		t.Fatalf("unexpected device entry: %#v", dev)
+	}
+	info := dev.DesktopDeviceInfo
+	if info.DeviceName != "MY-WIN-PC" || info.DeviceID != "DEV-WIN-1" || !info.EnableRemoteCommand || info.OsType != DesktopOSTypeWindows {
+		t.Fatalf("unexpected DesktopDeviceInfo: %#v", info)
+	}
+	if info.ToolCount != 2 {
+		t.Fatalf("expected ToolCount=2, got %d", info.ToolCount)
+	}
+	if len(info.ConnectedFolders) != 1 || info.ConnectedFolders[0].Name != `E:\Proj\gemini-desktop` {
+		t.Fatalf("unexpected ConnectedFolders: %#v", info.ConnectedFolders)
+	}
+
+	unreg := &UnregisterDeviceRequest{
+		RequestMetadata: &RequestMetadata{RequestID: "unreg-1"},
+		TargetSurface:   TargetSurfaceWindows,
+		DeviceID:        "DEV-WIN-1",
+	}
+	ub, err := Marshal(unreg)
+	if err != nil {
+		t.Fatalf("Marshal UnregisterDeviceRequest: %v", err)
+	}
+	var decUnreg UnregisterDeviceRequest
+	if err := Unmarshal(ub, &decUnreg); err != nil {
+		t.Fatalf("Unmarshal UnregisterDeviceRequest: %v", err)
+	}
+	if decUnreg.TargetSurface != TargetSurfaceWindows || decUnreg.DeviceID != "DEV-WIN-1" {
+		t.Fatalf("unexpected UnregisterDeviceRequest: %#v", decUnreg)
+	}
+}

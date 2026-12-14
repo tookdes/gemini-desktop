@@ -12,6 +12,8 @@ const (
 	// ServiceMethodPrefix is the GeminiNotifyService gRPC service path.
 	ServiceMethodPrefix = "/assistant.mobile.robin.notify.GeminiNotifyService/"
 	MethodRegister      = ServiceMethodPrefix + "RegisterDevice"
+	MethodListDevices   = ServiceMethodPrefix + "ListDevices"
+	MethodUnregister    = ServiceMethodPrefix + "UnregisterDevice"
 	MethodExecuteRemote = ServiceMethodPrefix + "ExecuteRemoteTools"
 )
 
@@ -50,6 +52,24 @@ func ResolveEndpoint(env, serverOverride string) (string, error) {
 func (c *Client) RegisterDevice(ctx context.Context, req *proto.RegisterDeviceRequest) (*proto.RegisterDeviceResponse, error) {
 	resp := &proto.RegisterDeviceResponse{}
 	if err := c.Unary(ctx, MethodRegister, req, resp); err != nil {
+		return nil, err
+	}
+	return resp, nil
+}
+
+// ListDevices calls GeminiNotifyService.ListDevices.
+func (c *Client) ListDevices(ctx context.Context, req *proto.ListDevicesRequest) (*proto.ListDevicesResponse, error) {
+	resp := &proto.ListDevicesResponse{}
+	if err := c.Unary(ctx, MethodListDevices, req, resp); err != nil {
+		return nil, err
+	}
+	return resp, nil
+}
+
+// UnregisterDevice calls GeminiNotifyService.UnregisterDevice.
+func (c *Client) UnregisterDevice(ctx context.Context, req *proto.UnregisterDeviceRequest) (*proto.UnregisterDeviceResponse, error) {
+	resp := &proto.UnregisterDeviceResponse{}
+	if err := c.Unary(ctx, MethodUnregister, req, resp); err != nil {
 		return nil, err
 	}
 	return resp, nil

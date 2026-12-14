@@ -115,8 +115,12 @@
       }
       policyBox._reloadPolicy=()=>{if(!policyLoaded)void loadPolicy();};
       void loadPolicy();
+      setupDevicesCard(policyBox);
     } else if(typeof el('ge-policy')?._reloadPolicy==='function'){
       el('ge-policy')._reloadPolicy();
+    }
+    if(typeof el('ge-devices-card')?._onStatus==='function'){
+      el('ge-devices-card')._onStatus(s);
     }
     let title,detail;
     const live=lastSnapshot?.connectorAvailable===true && s.connected && s.authorized;
@@ -188,6 +192,194 @@
       if(s?.tab)select(s.tab);
       render(s);
     }catch(error){window.__geLastError=String(error&&error.stack||error);}
+  }
+  function setupDevicesCard(anchorEl){
+    if(typeof api.getDevices!=='function' || el('ge-devices-card'))return;
+    const card=document.createElement('section');
+    card.id='ge-devices-card';
+    const header=document.createElement('div');header.className='ge-devices-head';
+    const titleWrap=document.createElement('div');
+    const title=document.createElement('strong');title.textContent='已注册设备';
+    const desc=document.createElement('p');desc.textContent='查看当前 Google 账号下已注册的桌面任务设备，可重新注册本机或注销不再使用的旧设备。';
+    titleWrap.append(title,desc);
+    const actions=document.createElement('div');actions.className='ge-devices-actions';
+    const btnRefresh=document.createElement('button');btnRefresh.type='button';btnRefresh.id='ge-devices-refresh';btnRefresh.className='btn-action';btnRefresh.textContent='刷新列表';
+    const btnRereg=document.createElement('button');btnRereg.type='button';btnRereg.id='ge-devices-reregister';btnRereg.className='btn-action';btnRereg.textContent='重新注册本机';
+    actions.append(btnRefresh,btnRereg);
+    header.append(titleWrap,actions);
+    const statusEl=document.createElement('div');statusEl.id='ge-devices-status';statusEl.setAttribute('aria-live','polite');
+    const listEl=document.createElement('div');listEl.id='ge-devices-list';
+    card.append(header,statusEl,listEl);
+    if(anchorEl)anchorEl.after(card);
+
+    let busy=false;
+    let autoLoaded=false;
+    let confirmId='';
+    let confirmTimer=null;
+
+    function setStatus(text,kind){
+      statusEl.textContent=text||'';
+      statusEl.dataset.state=kind||'';
+    }
+    function setBusy(next){
+      busy=next;
+      btnRefresh.disabled=next;
+      btnRereg.disabled=next;
+      for(const b of listEl.querySelectorAll('button.ge-dev-unreg'))b.disabled=next;
+    }
+    function clearConfirm(){
+      confirmId='';
+      if(confirmTimer){clearTimeout(confirmTimer);confirmTimer=null;}
+    }
+    function surfaceLabel(dev){
+      if(dev.target_surface===11 || dev.os_type===2)return 'Windows';
+      if(dev.target_surface===10)return 'Linux';
+      if(dev.target_surface===9 || dev.os_type===1)return 'macOS';
+      return '桌面端';
+    }
+    function formatTime(ms){
+      if(!ms || ms<=0)return '';
+      try{return new Date(ms).toLocaleString('zh-CN',{hour12:false});}catch{return '';}
+    }
+    function renderList(devices,currentId){
+      listEl.textContent='';
+      if(!devices || !devices.length){
+        const empty=document.createElement('div');
+        empty.className='ge-devices-empty';
+        empty.textContent=currentId?`暂无已注册设备（本机 ID：${currentId}）`:'当前账号下暂无已注册桌面设备。';
+        listEl.append(empty);
+        return;
+      }
+      for(const dev of devices){
+        const row=document.createElement('div');
+        row.className='ge-dev-row';
+        if(dev.is_current)row.dataset.current='true';
+        const info=document.createElement('div');info.className='ge-dev-info';
+        const top=document.createElement('div');top.className='ge-dev-title';
+        const name=document.createElement('span');name.className='ge-dev-name';name.textContent=dev.device_name||'未命名设备';
+        const surf=document.createElement('span');surf.className='ge-dev-badge';surf.textContent=surfaceLabel(dev);
+        top.append(name,surf);
+        if(dev.is_current){
+          const cur=document.createElement('span');cur.className='ge-dev-badge ge-dev-badge-cur';cur.textContent='当前设备';
+          top.append(cur);
+        }
+        const meta=document.createElement('div');meta.className='ge-dev-meta';
+        const idSpan=document.createElement('code');
+        const fullId=dev.device_id||'';
+        idSpan.textContent=fullId.length>20?fullId.slice(0,8)+'…'+fullId.slice(-6):fullId;
+        idSpan.title=fullId;
+        meta.append(idSpan);
+        const parts=[];
+        parts.push(dev.remote_enabled?'远程任务已启用':'远程任务未启用');
+        const folders=Array.isArray(dev.connected_folders)?dev.connected_folders:[];
+        parts.push(`${folders.length} 个文件夹`);
+        const ts=formatTime(dev.last_registered_ms);
+        if(ts)parts.push(`最近注册 ${ts}`);
+        const detailSpan=document.createElement('span');
+        detailSpan.textContent=' · '+parts.join(' · ');
+        if(folders.length)detailSpan.title='已连接文件夹：\n'+folders.join('\n');
+        meta.append(detailSpan);
+        info.append(top,meta);
+
+        const btnUnreg=document.createElement('button');
+        btnUnreg.type='button';
+        btnUnreg.className='btn-action ge-dev-unreg';
+        btnUnreg.disabled=busy;
+        const key=`${dev.target_surface||0}:${fullId}`;
+        btnUnreg.textContent=confirmId===key?'确认注销？':'注销设备';
+        if(confirmId===key)btnUnreg.dataset.confirm='true';
+        btnUnreg.addEventListener('click',async event=>{
+          if(!event.isTrusted || busy || !fullId)return;
+          if(confirmId!==key){
+            clearConfirm();
+            confirmId=key;
+            btnUnreg.textContent='确认注销？';
+            btnUnreg.dataset.confirm='true';
+            confirmTimer=setTimeout(()=>{
+              if(confirmId===key){
+                clearConfirm();
+                btnUnreg.textContent='注销设备';
+                delete btnUnreg.dataset.confirm;
+              }
+            },4000);
+            return;
+          }
+          clearConfirm();
+          setBusy(true);
+          setStatus(`正在注销 ${dev.device_name||fullId}…`,'');
+          try{
+            const res=await api.unregisterDevice({deviceId:fullId,targetSurface:dev.target_surface||0});
+            if(res && res.ok){
+              setStatus(`已注销设备：${dev.device_name||fullId}`,'ok');
+              await loadDevices(true);
+              void refresh();
+            }else{
+              setStatus(`注销失败：${res?.error||'未知错误'}`,'err');
+            }
+          }catch(err){
+            setStatus(`注销失败：${err?.message||String(err)}`,'err');
+          }finally{
+            setBusy(false);
+          }
+        });
+        row.append(info,btnUnreg);
+        listEl.append(row);
+      }
+    }
+    async function loadDevices(silent){
+      if(busy && !silent)return;
+      if(!silent){setBusy(true);setStatus('正在查询已注册设备…','');}
+      try{
+        const res=await api.getDevices();
+        if(res && res.ok){
+          autoLoaded=true;
+          renderList(res.devices,res.currentDeviceId);
+          if(!silent)setStatus(`共找到 ${res.devices.length} 台已注册设备`,'ok');
+        }else{
+          const msg=res?.error==='connector-unavailable'?'本地任务连接器未就绪，请先启用文件任务。':`查询失败：${res?.error||'未知错误'}`;
+          if(!silent)setStatus(msg,'warn');
+          else if(!listEl.children.length)setStatus(msg,'warn');
+        }
+      }catch(err){
+        if(!silent)setStatus(`查询失败：${err?.message||String(err)}`,'err');
+      }finally{
+        if(!silent)setBusy(false);
+      }
+    }
+    btnRefresh.addEventListener('click',event=>{
+      if(!event.isTrusted || busy)return;
+      clearConfirm();
+      void loadDevices(false);
+    });
+    btnRereg.addEventListener('click',async event=>{
+      if(!event.isTrusted || busy || typeof api.reregisterDevice!=='function')return;
+      clearConfirm();
+      setBusy(true);
+      setStatus('正在重新注册本机…','');
+      try{
+        const res=await api.reregisterDevice();
+        if(res && res.ok){
+          setStatus('本机重新注册成功','ok');
+          await loadDevices(true);
+          void refresh();
+        }else{
+          setStatus(`重新注册失败：${res?.error||'未知错误'}`,'err');
+        }
+      }catch(err){
+        setStatus(`重新注册失败：${err?.message||String(err)}`,'err');
+      }finally{
+        setBusy(false);
+      }
+    });
+    card._onStatus=s=>{
+      if(!autoLoaded && s && s.connected && s.authorized){
+        autoLoaded=true;
+        void loadDevices(true);
+      }
+    };
+    card._reloadDevices=()=>{
+      if(el('ge-devices-card') && !busy)void loadDevices(true);
+    };
   }
   function setupProxyCard(){
     if(typeof api.getProxy!=='function' || el('ge-proxy-card'))return;
@@ -430,7 +622,29 @@
       #ge-proxy-status[data-state=ok]{color:#21966b}
       #ge-proxy-status[data-state=warn]{color:var(--warning-color,#e09c25)}
       #ge-proxy-status[data-state=err]{color:var(--btn-danger-color,#d93025)}
-      @media(max-width:700px){.modal-body{min-width:0}.sidebar{max-width:152px}.tab-content{min-width:0;overflow-wrap:anywhere}.ge-proxy-grid,.ge-proxy-grid-2{grid-template-columns:1fr}}
+      #ge-devices-card{margin:0 0 18px;padding:15px 18px;border-radius:16px;border:1px solid var(--card-border);font-size:14px;line-height:1.55}
+      .ge-devices-head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:8px}
+      .ge-devices-head strong{display:block;font-size:15px;font-weight:600;margin-bottom:2px}
+      .ge-devices-head p{margin:0;font-size:12px;color:var(--text-secondary)}
+      .ge-devices-actions{display:flex;gap:8px;flex-wrap:wrap}
+      #ge-devices-status{font-size:12px;color:var(--text-secondary);min-height:16px;margin-bottom:8px}
+      #ge-devices-status[data-state=ok]{color:#21966b}
+      #ge-devices-status[data-state=warn]{color:var(--warning-color,#e09c25)}
+      #ge-devices-status[data-state=err]{color:var(--btn-danger-color,#d93025)}
+      #ge-devices-list{display:flex;flex-direction:column;gap:8px}
+      .ge-devices-empty{font-size:13px;color:var(--text-secondary);padding:6px 0}
+      .ge-dev-row{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 12px;border-radius:10px;border:1px solid var(--card-border);background:color-mix(in srgb,var(--card-bg) 60%,transparent)}
+      .ge-dev-row[data-current=true]{border-color:color-mix(in srgb,#21966b 55%,var(--card-border))}
+      .ge-dev-info{min-width:0;flex:1}
+      .ge-dev-title{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:2px}
+      .ge-dev-name{font-weight:600;font-size:13px}
+      .ge-dev-badge{font-size:11px;padding:1px 7px;border-radius:999px;border:1px solid var(--card-border);color:var(--text-secondary)}
+      .ge-dev-badge-cur{background:color-mix(in srgb,#21966b 18%,transparent);border-color:color-mix(in srgb,#21966b 50%,transparent);color:#21966b;font-weight:500}
+      .ge-dev-meta{font-size:12px;color:var(--text-secondary);overflow-wrap:anywhere}
+      .ge-dev-meta code{font-size:11px;padding:1px 5px;border-radius:4px;background:color-mix(in srgb,var(--card-border) 45%,transparent)}
+      .ge-dev-unreg{flex:none;font-size:12px;padding:5px 10px}
+      .ge-dev-unreg[data-confirm=true]{background:var(--btn-danger-color,#d93025);color:#fff;border-color:transparent}
+      @media(max-width:700px){.modal-body{min-width:0}.sidebar{max-width:152px}.tab-content{min-width:0;overflow-wrap:anywhere}.ge-proxy-grid,.ge-proxy-grid-2{grid-template-columns:1fr}.ge-dev-row{flex-direction:column;align-items:flex-start}}
     `;
     document.head.append(style);
     // The portable app does not install a login helper or modify the official startup entry.
@@ -440,7 +654,7 @@
     setupProxyCard();
     api.onTasksUpdated(data=>{lastSnapshot={connectorAvailable:data.connectorAvailable,taskSandboxAvailable:data.taskSandboxAvailable,connectedFolders:Array.isArray(data.connectedFolders)?data.connectedFolders:[]};void refresh()});
     api.onEnhancedTab(tab=>{select(tab);void refresh()});
-    api.onOpened(()=>{void refresh();el('ge-proxy-card')?._reloadProxy?.();});
+    api.onOpened(()=>{void refresh();el('ge-proxy-card')?._reloadProxy?.();el('ge-devices-card')?._reloadDevices?.();});
     let pollTimer=null;
     const stopPoll=()=>{if(pollTimer!==null){clearInterval(pollTimer);pollTimer=null;}};
     const startPoll=()=>{if(pollTimer===null && !document.hidden)pollTimer=setInterval(()=>{void refresh();},2100);};

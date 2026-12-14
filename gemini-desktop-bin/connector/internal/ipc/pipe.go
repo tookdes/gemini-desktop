@@ -46,12 +46,27 @@ type Message struct {
 	ProxyMode            string   `json:"proxy_mode,omitempty"`
 	ProxyURL             string   `json:"proxy_url,omitempty"`
 	ProxyBypass          string   `json:"proxy_bypass,omitempty"`
+	TargetSurface        int32    `json:"target_surface,omitempty"`
 }
 
 // FolderEntry represents a mounted folder item in REPLY.
 type FolderEntry struct {
 	Path string `json:"path"`
 	Name string `json:"name"`
+}
+
+// DeviceEntry represents a registered desktop device item in REPLY.
+type DeviceEntry struct {
+	DeviceID         string   `json:"device_id"`
+	DeviceName       string   `json:"device_name"`
+	DeliveryToken    string   `json:"delivery_token,omitempty"`
+	TargetSurface    int32    `json:"target_surface,omitempty"`
+	OsType           int32    `json:"os_type,omitempty"`
+	RemoteEnabled    bool     `json:"remote_enabled"`
+	ToolCount        int      `json:"tool_count,omitempty"`
+	ConnectedFolders []string `json:"connected_folders,omitempty"`
+	LastRegisteredMs int64    `json:"last_registered_ms,omitempty"`
+	IsCurrent        bool     `json:"is_current"`
 }
 
 // Reply represents an outgoing REPLY message for a shell request.
@@ -77,6 +92,8 @@ type Reply struct {
 	BrowserScriptTools   *bool         `json:"browser_script_tools,omitempty"`
 	UseAntigravityMcp    *bool         `json:"use_antigravity_mcp,omitempty"`
 	FileBackups          *bool         `json:"file_backups,omitempty"`
+	Devices              []DeviceEntry `json:"devices,omitempty"`
+	CurrentDeviceID      string        `json:"current_device_id,omitempty"`
 }
 
 // Event represents FOLDERS_CHANGED or TOKEN_REQUEST push events.
@@ -126,6 +143,9 @@ type Hooks struct {
 	BackupPolicy       func() bool
 	OnSetBackupPolicy  func(fileBackups *bool) (fileBackupsOn bool, err error)
 	OnSetProxy         func(mode, rawURL, bypass string) error
+	OnListDevices      func() (devices []DeviceEntry, currentDeviceID string, err error)
+	OnUnregisterDevice func(deviceID string, targetSurface int32) error
+	OnReregisterDevice func() error
 	Logger             *log.Logger
 }
 
@@ -541,6 +561,42 @@ func (s *Server) handleMessage(msg *Message) bool {
 			return false
 		}
 		s.log.Printf("[connector] Session pipe: SET_PROXY -> mode=%q", msg.ProxyMode)
+		s.sendReply(Reply{ID: msg.ID, OK: true})
+	case "LIST_DEVICES":
+		if s.hooks.OnListDevices == nil {
+			s.sendReply(Reply{ID: msg.ID, OK: false, Error: "device listing is not available"})
+			return false
+		}
+		devices, currentID, err := s.hooks.OnListDevices()
+		if err != nil {
+			s.sendReply(Reply{ID: msg.ID, OK: false, Error: err.Error()})
+			return false
+		}
+		s.sendReply(Reply{ID: msg.ID, OK: true, Devices: devices, CurrentDeviceID: currentID})
+	case "UNREGISTER_DEVICE":
+		if s.hooks.OnUnregisterDevice == nil {
+			s.sendReply(Reply{ID: msg.ID, OK: false, Error: "device unregistration is not available"})
+			return false
+		}
+		devID := strings.TrimSpace(msg.DeviceID)
+		if devID == "" {
+			s.sendReply(Reply{ID: msg.ID, OK: false, Error: "device_id is required"})
+			return false
+		}
+		if err := s.hooks.OnUnregisterDevice(devID, msg.TargetSurface); err != nil {
+			s.sendReply(Reply{ID: msg.ID, OK: false, Error: err.Error()})
+			return false
+		}
+		s.sendReply(Reply{ID: msg.ID, OK: true})
+	case "REREGISTER_DEVICE":
+		if s.hooks.OnReregisterDevice == nil {
+			s.sendReply(Reply{ID: msg.ID, OK: false, Error: "device registration is not available"})
+			return false
+		}
+		if err := s.hooks.OnReregisterDevice(); err != nil {
+			s.sendReply(Reply{ID: msg.ID, OK: false, Error: err.Error()})
+			return false
+		}
 		s.sendReply(Reply{ID: msg.ID, OK: true})
 	default:
 		s.log.Printf("[connector] Session pipe: ignoring unknown cmd %q.", msg.Cmd)

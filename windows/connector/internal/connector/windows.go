@@ -428,7 +428,10 @@ func newWindowsConnector(stateDir string, logger *log.Logger) (*windowsConnector
 			}
 			return nil
 		},
-		Logger: logger,
+		OnListDevices:      w.listRegisteredDevices,
+		OnUnregisterDevice: w.unregisterRegisteredDevice,
+		OnReregisterDevice: w.reregisterCurrentDevice,
+		Logger:             logger,
 	})
 	if err != nil {
 		rpcClient.Close()
@@ -560,6 +563,188 @@ func (w *windowsConnector) registerDeviceOnce(ctx context.Context) error {
 		w.rpcClient.Close()
 	}
 	return err
+}
+
+func (w *windowsConnector) listRegisteredDevices() ([]ipc.DeviceEntry, string, error) {
+	if w.rpcClient == nil {
+		return nil, w.getDeviceID(), errors.New("rpc client unavailable")
+	}
+	if !w.tokens.HasValidToken() {
+		w.tokens.RequestRefreshIfExpired()
+		return nil, w.getDeviceID(), errors.New("not signed in or token unavailable")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	defer cancel()
+
+	surfaces := []proto.TargetSurfaceType{
+		proto.TargetSurfaceWindows,
+		proto.TargetSurfaceLinux,
+		proto.TargetSurfaceMacOS,
+	}
+	type surfaceResult struct {
+		surface proto.TargetSurfaceType
+		resp    *proto.ListDevicesResponse
+		err     error
+	}
+	results := make([]surfaceResult, len(surfaces))
+	var wg sync.WaitGroup
+	for i, s := range surfaces {
+		wg.Add(1)
+		go func(idx int, surf proto.TargetSurfaceType) {
+			defer wg.Done()
+			resp, err := w.rpcClient.ListDevices(ctx, &proto.ListDevicesRequest{
+				TargetSurfaces: []proto.TargetSurfaceType{surf},
+			})
+			results[idx] = surfaceResult{surface: surf, resp: resp, err: err}
+		}(i, s)
+	}
+	wg.Wait()
+
+	currentID := w.getDeviceID()
+	byKey := make(map[string]ipc.DeviceEntry)
+	var firstErr error
+	authFailed := false
+	succeeded := 0
+	for _, r := range results {
+		if r.err != nil {
+			if firstErr == nil {
+				firstErr = r.err
+			}
+			if rpc.IsAuthError(r.err) {
+				authFailed = true
+			}
+			continue
+		}
+		succeeded++
+		if r.resp == nil {
+			continue
+		}
+		for _, dev := range r.resp.Devices {
+			if dev == nil {
+				continue
+			}
+			info := dev.DesktopDeviceInfo
+			entry := ipc.DeviceEntry{
+				DeliveryToken: dev.DeliveryToken,
+				TargetSurface: int32(r.surface),
+			}
+			if info != nil {
+				entry.DeviceID = strings.TrimSpace(info.DeviceID)
+				entry.DeviceName = strings.TrimSpace(info.DeviceName)
+				entry.OsType = int32(info.OsType)
+				entry.RemoteEnabled = info.EnableRemoteCommand
+				entry.ToolCount = info.ToolCount
+				for _, cf := range info.ConnectedFolders {
+					if cf != nil && strings.TrimSpace(cf.Name) != "" {
+						entry.ConnectedFolders = append(entry.ConnectedFolders, cf.Name)
+					}
+				}
+				if info.LastRegisteredTime != nil && (info.LastRegisteredTime.Seconds != 0 || info.LastRegisteredTime.Nanos != 0) {
+					entry.LastRegisteredMs = info.LastRegisteredTime.Seconds*1000 + int64(info.LastRegisteredTime.Nanos)/1e6
+				}
+			}
+			if entry.DeviceID == "" {
+				entry.DeviceID = strings.TrimSpace(dev.DeliveryToken)
+			}
+			if entry.DeviceID == "" {
+				continue
+			}
+			entry.IsCurrent = currentID != "" && strings.EqualFold(entry.DeviceID, currentID)
+			key := strings.ToUpper(entry.DeviceID)
+			if prev, exists := byKey[key]; !exists || entry.LastRegisteredMs > prev.LastRegisteredMs || (entry.IsCurrent && !prev.IsCurrent) {
+				byKey[key] = entry
+			}
+		}
+	}
+	if authFailed {
+		w.tokens.MarkInvalid()
+		w.tokens.RequestRefreshIfExpired()
+	}
+	if succeeded == 0 && firstErr != nil {
+		if !errors.Is(firstErr, context.Canceled) && !errors.Is(firstErr, context.DeadlineExceeded) && !authFailed {
+			w.rpcClient.Close()
+		}
+		return nil, currentID, firstErr
+	}
+	entries := make([]ipc.DeviceEntry, 0, len(byKey))
+	for _, e := range byKey {
+		entries = append(entries, e)
+	}
+	slices.SortFunc(entries, func(a, b ipc.DeviceEntry) int {
+		if a.IsCurrent != b.IsCurrent {
+			if a.IsCurrent {
+				return -1
+			}
+			return 1
+		}
+		if a.LastRegisteredMs != b.LastRegisteredMs {
+			if a.LastRegisteredMs > b.LastRegisteredMs {
+				return -1
+			}
+			return 1
+		}
+		return strings.Compare(strings.ToLower(a.DeviceName), strings.ToLower(b.DeviceName))
+	})
+	return entries, currentID, nil
+}
+
+func (w *windowsConnector) unregisterRegisteredDevice(deviceID string, targetSurface int32) error {
+	if w.rpcClient == nil {
+		return errors.New("rpc client unavailable")
+	}
+	devID := strings.TrimSpace(deviceID)
+	if devID == "" {
+		return errors.New("device_id is required")
+	}
+	if !w.tokens.HasValidToken() {
+		w.tokens.RequestRefreshIfExpired()
+		return errors.New("not signed in or token unavailable")
+	}
+	surface := proto.TargetSurfaceType(targetSurface)
+	if surface == proto.TargetSurfaceUnspecified {
+		surface = proto.TargetSurfaceWindows
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	defer cancel()
+	_, err := w.rpcClient.UnregisterDevice(ctx, &proto.UnregisterDeviceRequest{
+		TargetSurface: surface,
+		DeviceID:      devID,
+	})
+	if err != nil {
+		if rpc.IsAuthError(err) {
+			w.tokens.MarkInvalid()
+			w.tokens.RequestRefreshIfExpired()
+		} else if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+			w.rpcClient.Close()
+		}
+		return err
+	}
+	if cur := w.getDeviceID(); cur != "" && strings.EqualFold(devID, cur) {
+		w.notifyStatus("unregistered")
+	}
+	return nil
+}
+
+func (w *windowsConnector) reregisterCurrentDevice() error {
+	if !w.tokens.HasValidToken() {
+		w.tokens.RequestRefreshIfExpired()
+		return errors.New("not signed in or token unavailable")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	defer cancel()
+	if err := w.registerDeviceOnce(ctx); err != nil {
+		if rpc.IsAuthError(err) {
+			w.tokens.MarkInvalid()
+			w.tokens.RequestRefreshIfExpired()
+		}
+		w.notifyStatus("registration-failed")
+		return err
+	}
+	w.notifyStatus("registered")
+	if w.sessions != nil {
+		w.sessions.RetryFailed("manual_reregister")
+	}
+	return nil
 }
 
 // windowsStreamOpener wraps an rpc StreamOpener so that stream retries on the

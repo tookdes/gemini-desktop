@@ -259,6 +259,46 @@ function register(ipc, authorized) {
       try{await sess.closeAllConnections?.();}catch{}
     }
   });
+  ipc.handleIpc('settings:enhanced-devices',async ev=>{
+    if(!guard(ev)||!host||typeof host.listDevices!=='function') return {ok:false,error:'connector-unavailable'};
+    try{
+      const r=await host.listDevices();
+      if(!r) return {ok:false,error:'connector-unavailable'};
+      if(r.ok!==true) return {ok:false,error:r.error||'failed'};
+      return {
+        ok:true,
+        currentDeviceId: typeof r.current_device_id==='string'?r.current_device_id:'',
+        devices: Array.isArray(r.devices)?r.devices:[],
+      };
+    }catch(err){
+      return {ok:false,error:err?.message||String(err)};
+    }
+  });
+  ipc.handleIpc('settings:enhanced-unregister-device',async(ev,arg)=>{
+    if(!guard(ev)||!host||typeof host.unregisterDevice!=='function') return {ok:false,error:'connector-unavailable'};
+    const deviceId=typeof arg==='string'?arg.trim():typeof arg?.deviceId==='string'?arg.deviceId.trim():'';
+    const targetSurface=Number.isInteger(arg?.targetSurface)?arg.targetSurface:0;
+    if(!deviceId) return {ok:false,error:'device_id is required'};
+    try{
+      const r=await host.unregisterDevice(deviceId,targetSurface);
+      if(!r) return {ok:false,error:'connector-unavailable'};
+      if(r.ok!==true) return {ok:false,error:r.error||'failed'};
+      return {ok:true};
+    }catch(err){
+      return {ok:false,error:err?.message||String(err)};
+    }
+  });
+  ipc.handleIpc('settings:enhanced-reregister-device',async ev=>{
+    if(!guard(ev)||!host||typeof host.reregisterDevice!=='function') return {ok:false,error:'connector-unavailable'};
+    try{
+      const r=await host.reregisterDevice();
+      if(!r) return {ok:false,error:'connector-unavailable'};
+      if(r.ok!==true) return {ok:false,error:r.error||'failed'};
+      return {ok:true};
+    }catch(err){
+      return {ok:false,error:err?.message||String(err)};
+    }
+  });
   ipc.handleIpc('settings:enhanced-attach',async(ev,folder)=>{
     if(!guard(ev)||!host)return null;
     return bridge.attach(host,()=>granted,folder);

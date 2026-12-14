@@ -301,3 +301,97 @@ func TestClientConfiguresHTTP2Keepalive(t *testing.T) {
 		})
 	}
 }
+
+func TestListDevicesAndUnregisterDeviceRPC(t *testing.T) {
+	var paths []string
+	var unregID string
+	var unregSurface proto.TargetSurfaceType
+
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		paths = append(paths, r.URL.Path)
+		frame, err := ReadFrame(r.Body)
+		if err != nil {
+			t.Errorf("ReadFrame: %v", err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		var rb []byte
+		switch r.URL.Path {
+		case MethodListDevices:
+			var req proto.ListDevicesRequest
+			if err := proto.Unmarshal(frame, &req); err != nil {
+				t.Errorf("Unmarshal ListDevicesRequest: %v", err)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			rb, _ = proto.Marshal(&proto.ListDevicesResponse{
+				Devices: []*proto.RegisteredDevice{
+					{
+						DeliveryToken: "tok-1",
+						DesktopDeviceInfo: &proto.DesktopDeviceInfo{
+							DeviceName:          "WORKSTATION",
+							DeviceID:            "DEV-1",
+							EnableRemoteCommand: true,
+							OsType:              proto.DesktopOSTypeWindows,
+						},
+					},
+				},
+			})
+		case MethodUnregister:
+			var req proto.UnregisterDeviceRequest
+			if err := proto.Unmarshal(frame, &req); err != nil {
+				t.Errorf("Unmarshal UnregisterDeviceRequest: %v", err)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			unregID = req.DeviceID
+			unregSurface = req.TargetSurface
+			rb, _ = proto.Marshal(&proto.UnregisterDeviceResponse{})
+		default:
+			t.Errorf("unexpected RPC path: %s", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "application/grpc")
+		w.Header().Set("Trailer", "Grpc-Status, Grpc-Message")
+		w.WriteHeader(http.StatusOK)
+		_ = WriteFrame(w, rb)
+		w.Header().Set("Grpc-Status", "0")
+	}))
+	srv.EnableHTTP2 = true
+	srv.StartTLS()
+	defer srv.Close()
+
+	client, err := NewClient(ClientConfig{
+		Endpoint:      srv.URL,
+		TLSConfig:     srv.Client().Transport.(*http.Transport).TLSClientConfig,
+		TokenProvider: StaticTokenProvider("ya29.test-token"),
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	defer client.Close()
+
+	listResp, err := client.ListDevices(context.Background(), &proto.ListDevicesRequest{
+		TargetSurfaces: []proto.TargetSurfaceType{proto.TargetSurfaceWindows},
+	})
+	if err != nil {
+		t.Fatalf("ListDevices: %v", err)
+	}
+	if len(listResp.Devices) != 1 || listResp.Devices[0].DesktopDeviceInfo.DeviceID != "DEV-1" {
+		t.Fatalf("unexpected ListDevicesResponse: %#v", listResp)
+	}
+
+	if _, err := client.UnregisterDevice(context.Background(), &proto.UnregisterDeviceRequest{
+		TargetSurface: proto.TargetSurfaceWindows,
+		DeviceID:      "DEV-1",
+	}); err != nil {
+		t.Fatalf("UnregisterDevice: %v", err)
+	}
+	if unregID != "DEV-1" || unregSurface != proto.TargetSurfaceWindows {
+		t.Fatalf("unexpected unregister params: id=%q surface=%d", unregID, unregSurface)
+	}
+	if len(paths) != 2 || paths[0] != MethodListDevices || paths[1] != MethodUnregister {
+		t.Fatalf("unexpected RPC paths: %v", paths)
+	}
+}

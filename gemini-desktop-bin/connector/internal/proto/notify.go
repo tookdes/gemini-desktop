@@ -15,6 +15,7 @@ type TargetSurfaceType int32
 
 const (
 	TargetSurfaceUnspecified TargetSurfaceType = 0
+	TargetSurfaceMacOS       TargetSurfaceType = 9
 	TargetSurfaceLinux       TargetSurfaceType = 10
 	TargetSurfaceWindows     TargetSurfaceType = 11
 )
@@ -304,6 +305,7 @@ const (
 // Per 1.24.6, tool_declarations(2), bundled_mcp_servers(10), and skill_declarations(11) are omitted on wire.
 type DesktopDeviceInfo struct {
 	DeviceName                  string
+	ToolCount                   int
 	ConnectedFolders            []*ConnectedFolder
 	LastRegisteredTime          *Timestamp
 	DeviceID                    string
@@ -355,6 +357,13 @@ func (m *DesktopDeviceInfo) UnmarshalPB(b []byte) error {
 		switch fn {
 		case 1:
 			m.DeviceName, err = d.ReadString()
+		case 2:
+			var raw []byte
+			raw, err = d.Skip(fn, wt)
+			if err == nil {
+				m.ToolCount++
+				m.Unknown = append(m.Unknown, raw...)
+			}
 		case 3:
 			cf := &ConnectedFolder{}
 			if err = d.ReadMessage(cf); err == nil {
@@ -568,6 +577,261 @@ func (m *RegisterDeviceResponse) UnmarshalPB(b []byte) error {
 		case 3:
 			m.DeviceRegistration = &DeviceRegistration{}
 			err = d.ReadMessage(m.DeviceRegistration)
+		default:
+			var raw []byte
+			raw, err = d.Skip(fn, wt)
+			if err == nil {
+				m.Unknown = append(m.Unknown, raw...)
+			}
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ListDevicesRequest represents assistant.mobile.robin.notify.ListDevicesRequest.
+type ListDevicesRequest struct {
+	RequestMetadata *RequestMetadata
+	TargetSurfaces  []TargetSurfaceType
+	Unknown         []byte
+}
+
+func (m *ListDevicesRequest) MarshalPB() ([]byte, error) {
+	if m == nil {
+		return nil, nil
+	}
+	e := NewEncoder()
+	if m.RequestMetadata != nil {
+		if err := e.AppendMessage(1, m.RequestMetadata); err != nil {
+			return nil, err
+		}
+	}
+	for _, surface := range m.TargetSurfaces {
+		e.AppendInt32(4, int32(surface))
+	}
+	e.AppendRaw(m.Unknown)
+	return e.Bytes(), nil
+}
+
+func (m *ListDevicesRequest) UnmarshalPB(b []byte) error {
+	d := NewDecoder(b)
+	for d.More() {
+		fn, wt, err := d.NextTag()
+		if err != nil {
+			return err
+		}
+		switch fn {
+		case 1:
+			m.RequestMetadata = &RequestMetadata{}
+			err = d.ReadMessage(m.RequestMetadata)
+		case 4:
+			var vals []int32
+			vals, err = d.ReadPackedInt32(wt)
+			if err == nil {
+				for _, v := range vals {
+					m.TargetSurfaces = append(m.TargetSurfaces, TargetSurfaceType(v))
+				}
+			}
+		default:
+			var raw []byte
+			raw, err = d.Skip(fn, wt)
+			if err == nil {
+				m.Unknown = append(m.Unknown, raw...)
+			}
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// RegisteredDevice represents an entry in ListDevicesResponse.
+type RegisteredDevice struct {
+	DeliveryToken     string
+	DesktopDeviceInfo *DesktopDeviceInfo
+	Unknown           []byte
+}
+
+func (m *RegisteredDevice) MarshalPB() ([]byte, error) {
+	if m == nil {
+		return nil, nil
+	}
+	e := NewEncoder()
+	e.AppendString(1, m.DeliveryToken)
+	if m.DesktopDeviceInfo != nil {
+		if err := e.AppendMessage(2, m.DesktopDeviceInfo); err != nil {
+			return nil, err
+		}
+	}
+	e.AppendRaw(m.Unknown)
+	return e.Bytes(), nil
+}
+
+func (m *RegisteredDevice) UnmarshalPB(b []byte) error {
+	d := NewDecoder(b)
+	for d.More() {
+		fn, wt, err := d.NextTag()
+		if err != nil {
+			return err
+		}
+		switch fn {
+		case 1:
+			m.DeliveryToken, err = d.ReadString()
+		case 2:
+			m.DesktopDeviceInfo = &DesktopDeviceInfo{}
+			err = d.ReadMessage(m.DesktopDeviceInfo)
+		default:
+			var raw []byte
+			raw, err = d.Skip(fn, wt)
+			if err == nil {
+				m.Unknown = append(m.Unknown, raw...)
+			}
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ListDevicesResponse represents assistant.mobile.robin.notify.ListDevicesResponse.
+type ListDevicesResponse struct {
+	Devices []*RegisteredDevice
+	Unknown []byte
+}
+
+func (m *ListDevicesResponse) MarshalPB() ([]byte, error) {
+	if m == nil {
+		return nil, nil
+	}
+	e := NewEncoder()
+	for _, dev := range m.Devices {
+		if dev != nil {
+			if err := e.AppendMessage(1, dev); err != nil {
+				return nil, err
+			}
+		}
+	}
+	e.AppendRaw(m.Unknown)
+	return e.Bytes(), nil
+}
+
+func (m *ListDevicesResponse) UnmarshalPB(b []byte) error {
+	d := NewDecoder(b)
+	for d.More() {
+		fn, wt, err := d.NextTag()
+		if err != nil {
+			return err
+		}
+		switch fn {
+		case 1:
+			dev := &RegisteredDevice{}
+			if err = d.ReadMessage(dev); err == nil {
+				m.Devices = append(m.Devices, dev)
+			}
+		default:
+			var raw []byte
+			raw, err = d.Skip(fn, wt)
+			if err == nil {
+				m.Unknown = append(m.Unknown, raw...)
+			}
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// UnregisterDeviceRequest represents assistant.mobile.robin.notify.UnregisterDeviceRequest.
+type UnregisterDeviceRequest struct {
+	RequestMetadata *RequestMetadata
+	TargetSurface   TargetSurfaceType
+	DeviceID        string
+	Unknown         []byte
+}
+
+func (m *UnregisterDeviceRequest) MarshalPB() ([]byte, error) {
+	if m == nil {
+		return nil, nil
+	}
+	e := NewEncoder()
+	if m.RequestMetadata != nil {
+		if err := e.AppendMessage(1, m.RequestMetadata); err != nil {
+			return nil, err
+		}
+	}
+	e.AppendInt32(4, int32(m.TargetSurface))
+	e.AppendString(5, m.DeviceID)
+	e.AppendRaw(m.Unknown)
+	return e.Bytes(), nil
+}
+
+func (m *UnregisterDeviceRequest) UnmarshalPB(b []byte) error {
+	d := NewDecoder(b)
+	for d.More() {
+		fn, wt, err := d.NextTag()
+		if err != nil {
+			return err
+		}
+		switch fn {
+		case 1:
+			m.RequestMetadata = &RequestMetadata{}
+			err = d.ReadMessage(m.RequestMetadata)
+		case 4:
+			var v int32
+			v, err = d.ReadInt32()
+			m.TargetSurface = TargetSurfaceType(v)
+		case 5:
+			m.DeviceID, err = d.ReadString()
+		default:
+			var raw []byte
+			raw, err = d.Skip(fn, wt)
+			if err == nil {
+				m.Unknown = append(m.Unknown, raw...)
+			}
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// UnregisterDeviceResponse represents assistant.mobile.robin.notify.UnregisterDeviceResponse.
+type UnregisterDeviceResponse struct {
+	ResponseMetadata *ResponseMetadata
+	Unknown          []byte
+}
+
+func (m *UnregisterDeviceResponse) MarshalPB() ([]byte, error) {
+	if m == nil {
+		return nil, nil
+	}
+	e := NewEncoder()
+	if m.ResponseMetadata != nil {
+		if err := e.AppendMessage(1, m.ResponseMetadata); err != nil {
+			return nil, err
+		}
+	}
+	e.AppendRaw(m.Unknown)
+	return e.Bytes(), nil
+}
+
+func (m *UnregisterDeviceResponse) UnmarshalPB(b []byte) error {
+	d := NewDecoder(b)
+	for d.More() {
+		fn, wt, err := d.NextTag()
+		if err != nil {
+			return err
+		}
+		switch fn {
+		case 1:
+			m.ResponseMetadata = &ResponseMetadata{}
+			err = d.ReadMessage(m.ResponseMetadata)
 		default:
 			var raw []byte
 			raw, err = d.Skip(fn, wt)
