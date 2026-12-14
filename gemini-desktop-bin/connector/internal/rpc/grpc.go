@@ -343,7 +343,12 @@ func (c *Client) Unary(ctx context.Context, method string, req, resp proto.Messa
 		}
 		return fmt.Errorf("rpc: read response frame: %w", err)
 	}
-	_, _ = io.Copy(io.Discard, br)
+	if _, derr := io.Copy(io.Discard, br); derr != nil {
+		if st := checkGRPCStatus(httpResp.Header, httpResp.Trailer, httpResp.StatusCode); st != nil {
+			return st
+		}
+		return fmt.Errorf("rpc: drain response stream: %w", derr)
+	}
 
 	if st := checkGRPCStatus(httpResp.Header, httpResp.Trailer, httpResp.StatusCode); st != nil {
 		return st

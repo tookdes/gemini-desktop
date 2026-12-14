@@ -16,6 +16,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf16"
 	"unicode/utf8"
 
 	"gemini-connector/internal/proto"
@@ -558,6 +559,14 @@ func (d *Dispatcher) handleViewFile(ctx context.Context, execCtx ExecContext, ar
 			nextStart = ln
 			break
 		}
+		if linesEmitted == 0 && len(formatted) > maxViewBytes {
+			out.WriteString(truncateUTF8Bytes(formatted, maxViewBytes-1))
+			out.WriteByte('\n')
+			linesEmitted++
+			truncated = true
+			nextStart = ln + 1
+			break
+		}
 		out.WriteString(formatted)
 		linesEmitted++
 	}
@@ -667,11 +676,15 @@ func (d *Dispatcher) handleReplaceFileContent(execCtx ExecContext, args map[stri
 		return SoftError("Failed to edit file: %v", err)
 	}
 
-	updated, count, err := applyEditChunks(string(raw), []editChunk{{
+	text, meta, err := decodeEditableText(raw)
+	if err != nil {
+		return SoftError("Failed to edit file: %v", err)
+	}
+	updated, count, err := applyEditChunks(text, []editChunk{{
 		startLine:     startLine,
 		endLine:       endLine,
-		target:        targetContent,
-		replacement:   replContent,
+		target:        strings.ReplaceAll(targetContent, "\r\n", "\n"),
+		replacement:   strings.ReplaceAll(replContent, "\r\n", "\n"),
 		allowMultiple: allowMultiple,
 	}})
 	if err != nil {
@@ -682,7 +695,7 @@ func (d *Dispatcher) handleReplaceFileContent(execCtx ExecContext, args map[stri
 			return SoftError("Failed to create backup: %v", berr)
 		}
 	}
-	if err := os.WriteFile(target, []byte(updated), 0o644); err != nil {
+	if err := os.WriteFile(target, encodeEditableText(updated, meta), 0o644); err != nil {
 		return SoftError("Failed to edit file: %v", err)
 	}
 	return ToolResult{Data: map[string]any{
@@ -711,7 +724,17 @@ func (d *Dispatcher) handleMultiReplaceFileContent(execCtx ExecContext, args map
 	if err != nil {
 		return SoftError("Failed to apply multi-replace: %v", err)
 	}
-	updated, total, err := applyEditChunks(string(raw), chunks)
+	text, meta, err := decodeEditableText(raw)
+	if err != nil {
+		return SoftError("Failed to apply multi-replace: %v", err)
+	}
+	normChunks := make([]editChunk, len(chunks))
+	for i, ch := range chunks {
+		ch.target = strings.ReplaceAll(ch.target, "\r\n", "\n")
+		ch.replacement = strings.ReplaceAll(ch.replacement, "\r\n", "\n")
+		normChunks[i] = ch
+	}
+	updated, total, err := applyEditChunks(text, normChunks)
 	if err != nil {
 		return SoftError("Failed to apply multi-replace: %v", err)
 	}
@@ -720,7 +743,7 @@ func (d *Dispatcher) handleMultiReplaceFileContent(execCtx ExecContext, args map
 			return SoftError("Failed to create backup: %v", berr)
 		}
 	}
-	if err := os.WriteFile(target, []byte(updated), 0o644); err != nil {
+	if err := os.WriteFile(target, encodeEditableText(updated, meta), 0o644); err != nil {
 		return SoftError("Failed to apply multi-replace: %v", err)
 	}
 	return ToolResult{Data: map[string]any{
@@ -796,6 +819,129 @@ type byteSpan struct {
 	start int
 	end   int
 	repl  string
+}
+
+
+type textFileEncoding int
+
+const (
+	textEncodingUTF8 textFileEncoding = iota
+	textEncodingUTF16LE
+	textEncodingUTF16BE
+)
+
+type textFileMeta struct {
+	encoding textFileEncoding
+	hasBOM   bool
+	useCRLF  bool
+}
+
+func decodeEditableText(raw []byte) (string, textFileMeta, error) {
+	var meta textFileMeta
+	var decoded []byte
+
+	switch {
+	case len(raw) >= 2 && raw[0] == 0xFF && raw[1] == 0xFE:
+		meta.encoding = textEncodingUTF16LE
+		meta.hasBOM = true
+		d, ok := decodeUTF16(raw)
+		if !ok {
+			return "", meta, fmt.Errorf("invalid UTF-16LE file")
+		}
+		decoded = d
+	case len(raw) >= 2 && raw[0] == 0xFE && raw[1] == 0xFF:
+		meta.encoding = textEncodingUTF16BE
+		meta.hasBOM = true
+		d, ok := decodeUTF16(raw)
+		if !ok {
+			return "", meta, fmt.Errorf("invalid UTF-16BE file")
+		}
+		decoded = d
+	case len(raw) >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF:
+		meta.encoding = textEncodingUTF8
+		meta.hasBOM = true
+		decoded = raw[3:]
+	default:
+		if d, ok := decodeUTF16(raw); ok {
+			// Detect endianness of BOM-less UTF-16 by counting NULs in even vs odd positions.
+			evenNulls, oddNulls := 0, 0
+			for i := 0; i+1 < len(raw) && i < 256; i += 2 {
+				if raw[i] == 0 {
+					evenNulls++
+				}
+				if raw[i+1] == 0 {
+					oddNulls++
+				}
+			}
+			if evenNulls > oddNulls {
+				meta.encoding = textEncodingUTF16BE
+			} else {
+				meta.encoding = textEncodingUTF16LE
+			}
+			decoded = d
+		} else {
+			meta.encoding = textEncodingUTF8
+			decoded = raw
+		}
+	}
+
+	if isBinaryData(decoded) {
+		return "", meta, fmt.Errorf("cannot edit binary or non-text file")
+	}
+	s := string(decoded)
+	meta.useCRLF = strings.Contains(s, "\r\n")
+	if meta.useCRLF {
+		s = strings.ReplaceAll(s, "\r\n", "\n")
+	}
+	return s, meta, nil
+}
+
+func encodeEditableText(text string, meta textFileMeta) []byte {
+	if meta.useCRLF {
+		text = strings.ReplaceAll(text, "\r\n", "\n")
+		text = strings.ReplaceAll(text, "\n", "\r\n")
+	}
+	switch meta.encoding {
+	case textEncodingUTF16LE:
+		units := utf16.Encode([]rune(text))
+		out := make([]byte, 0, len(units)*2+2)
+		if meta.hasBOM {
+			out = append(out, 0xFF, 0xFE)
+		}
+		for _, u := range units {
+			out = append(out, byte(u), byte(u>>8))
+		}
+		return out
+	case textEncodingUTF16BE:
+		units := utf16.Encode([]rune(text))
+		out := make([]byte, 0, len(units)*2+2)
+		if meta.hasBOM {
+			out = append(out, 0xFE, 0xFF)
+		}
+		for _, u := range units {
+			out = append(out, byte(u>>8), byte(u))
+		}
+		return out
+	default:
+		if meta.hasBOM {
+			out := make([]byte, 0, len(text)+3)
+			out = append(out, 0xEF, 0xBB, 0xBF)
+			out = append(out, text...)
+			return out
+		}
+		return []byte(text)
+	}
+}
+
+func truncateUTF8Bytes(s string, maxBytes int) string {
+	if len(s) <= maxBytes || maxBytes <= 0 {
+		return s
+	}
+	n := maxBytes
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
 }
 
 func applyEditChunks(content string, chunks []editChunk) (string, int, error) {

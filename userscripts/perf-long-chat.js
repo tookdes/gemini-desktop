@@ -6,15 +6,14 @@
 // @description:zh-TW 使用 CSS content-visibility 跳過長對話中視口外歷史訊息的版面與重繪，保留最近兩輪即時渲染；切換對話時短暫暫停並在掛載穩定後重新啟用，避免捲不到最新訊息底部。
 // @target main
 
-(() => {
+return (() => {
   'use strict';
   if (window.top !== window) return;
 
   const STYLE_ID = 'ge-perf-long-chat-style';
   const ACTIVE_CLASS = 'ge-perf-long-chat-active';
-  const SETTLE_INITIAL_MS = 900;
   const SETTLE_DEBOUNCE_MS = 500;
-  const SETTLE_MAX_MS = 2200;
+  const SETTLE_MAX_MS = 6000;
 
   const CSS_TEXT = `
     html.${ACTIVE_CLASS} .conversation-container:has(~ .conversation-container ~ .conversation-container) {
@@ -42,11 +41,27 @@
     }
   }
 
+  function getConversationKey() {
+    // Normalize to conversation path only so query changes like ?hl=en do not trigger a chat switch.
+    return (location.pathname || '/').replace(/\/+$/, '') || '/';
+  }
+
+  function isEditableTarget(target) {
+    if (!target || target.nodeType !== 1) return false;
+    const tag = target.tagName;
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true;
+    if (target.isContentEditable) return true;
+    return Boolean(target.closest?.('[contenteditable="true"],[role="textbox"]'));
+  }
+
   let settleTimer = null;
   let maxTimer = null;
+  let pinRafId = null;
   let userScrolledUp = false;
-  let lastRoute = location.pathname + location.search;
+  let lastConvKey = getConversationKey();
   let pendingRouteSettle = false;
+  let pendingConvKey = null;
+  let sawNewContent = false;
 
   function clearTimers() {
     if (settleTimer) {
@@ -56,6 +71,10 @@
     if (maxTimer) {
       clearTimeout(maxTimer);
       maxTimer = null;
+    }
+    if (pinRafId !== null) {
+      cancelAnimationFrame(pinRafId);
+      pinRafId = null;
     }
   }
 
@@ -77,63 +96,96 @@
 
   function activate() {
     clearTimers();
-    const shouldPinBottom = pendingRouteSettle && !userScrolledUp;
+    const convKeyAtActivate = pendingConvKey;
+    const shouldPinBottom =
+      pendingRouteSettle &&
+      sawNewContent &&
+      !userScrolledUp &&
+      convKeyAtActivate === getConversationKey();
+
     pendingRouteSettle = false;
+    pendingConvKey = null;
+    sawNewContent = false;
 
     const scroller = shouldPinBottom ? findChatScroller() : null;
-    const wasNearBottom = scroller
-      ? scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight <= 240
-      : false;
-
     document.documentElement.classList.add(ACTIVE_CLASS);
 
-    if (scroller && (wasNearBottom || shouldPinBottom)) {
-      requestAnimationFrame(() => {
-        if (!userScrolledUp && scroller.isConnected) {
+    if (scroller && shouldPinBottom) {
+      pinRafId = requestAnimationFrame(() => {
+        pinRafId = null;
+        if (
+          !userScrolledUp &&
+          !pendingRouteSettle &&
+          convKeyAtActivate === getConversationKey() &&
+          scroller.isConnected
+        ) {
           scroller.scrollTop = scroller.scrollHeight;
         }
       });
     }
   }
 
-  function pauseForRouteChange() {
+  function pauseForRouteChange(convKey) {
+    clearTimers();
     document.documentElement.classList.remove(ACTIVE_CLASS);
     userScrolledUp = false;
     pendingRouteSettle = true;
-    clearTimers();
-    settleTimer = setTimeout(activate, SETTLE_INITIAL_MS);
+    pendingConvKey = convKey;
+    sawNewContent = false;
     maxTimer = setTimeout(activate, SETTLE_MAX_MS);
   }
 
   function bumpSettleDebounce() {
     if (!pendingRouteSettle) return;
+    sawNewContent = true;
     if (settleTimer) clearTimeout(settleTimer);
     settleTimer = setTimeout(activate, SETTLE_DEBOUNCE_MS);
   }
 
   function checkRoute() {
-    const next = location.pathname + location.search;
-    if (next !== lastRoute) {
-      lastRoute = next;
-      pauseForRouteChange();
+    const next = getConversationKey();
+    if (next !== lastConvKey) {
+      lastConvKey = next;
+      pauseForRouteChange(next);
+    }
+  }
+
+  function markUserScrollUp() {
+    userScrolledUp = true;
+    if (pinRafId !== null) {
+      cancelAnimationFrame(pinRafId);
+      pinRafId = null;
     }
   }
 
   function onWheel(e) {
-    if (pendingRouteSettle && e.deltaY < 0) {
-      userScrolledUp = true;
+    if ((pendingRouteSettle || pinRafId !== null) && e.deltaY < 0) {
+      const scroller = findChatScroller();
+      if (!scroller || scroller.contains(e.target) || e.target === document || e.target === document.documentElement) {
+        markUserScrollUp();
+      }
     }
   }
 
-  function onTouchStart() {
-    if (pendingRouteSettle) {
-      userScrolledUp = true;
+  function onTouchStart(e) {
+    if (pendingRouteSettle || pinRafId !== null) {
+      const scroller = findChatScroller();
+      if (!scroller || scroller.contains(e.target)) {
+        markUserScrollUp();
+      }
     }
   }
 
   function onKeyDown(e) {
-    if (pendingRouteSettle && (e.key === 'PageUp' || e.key === 'ArrowUp' || e.key === 'Home')) {
-      userScrolledUp = true;
+    if (!(pendingRouteSettle || pinRafId !== null)) return;
+    if (isEditableTarget(e.target)) return;
+    const isScrollUpKey =
+      e.key === 'PageUp' ||
+      e.key === 'ArrowUp' ||
+      e.key === 'Home' ||
+      ((e.key === ' ' || e.code === 'Space') && e.shiftKey);
+    if (isScrollUpKey) {
+      markUserScrollUp();
     }
   }
 
@@ -174,10 +226,15 @@
 
   observer.observe(document.documentElement, { childList: true, subtree: true });
 
-  // Pause briefly on initial load so the opened conversation lands cleanly at the bottom.
-  pauseForRouteChange();
+  // If the conversation is already mounted (e.g. script hot-reload while reading mid-page),
+  // activate directly without forcing scrollTop; otherwise wait for initial content mount.
+  if (document.querySelector('.conversation-container')) {
+    document.documentElement.classList.add(ACTIVE_CLASS);
+  } else {
+    pauseForRouteChange(lastConvKey);
+  }
 
-  return () => {
+  const cleanup = () => {
     clearTimers();
     observer.disconnect();
     history.pushState = origPushState;
@@ -193,4 +250,8 @@
       document.getElementById(STYLE_ID)?.remove();
     }
   };
+  if (typeof geminiUserscript !== 'undefined' && typeof geminiUserscript?.onCleanup === 'function') {
+    geminiUserscript.onCleanup(cleanup);
+  }
+  return cleanup;
 })();

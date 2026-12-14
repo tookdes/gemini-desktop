@@ -883,10 +883,14 @@ function getActionGroupContainer(btn) {
 
 function triggerHumanClick(btn, label) {
   if (!isClickable(btn)) return;
+  const originPath = location.pathname;
   clickedElements.set(btn, Date.now());
 
   trackTimeout(() => {
-    if (!config.enabled || !isElementConnected(btn) || btn.disabled) return;
+    if (disposed || !config.enabled || location.pathname !== originPath || !isElementConnected(btn) || btn.disabled) return;
+    const currentLabel = extractCleanLabel(btn);
+    const currentScore = scoreButton(currentLabel);
+    if (currentScore <= 0 || !isSafeContext(btn, currentScore)) return;
     try {
       const eventInit = {bubbles: true, cancelable: true, view: window};
       if (typeof btn.dispatchEvent === 'function') {
@@ -904,12 +908,12 @@ function triggerHumanClick(btn, label) {
         }
       }
       btn.click();
-      geminiUserscript.log(`auto-allowed action: "${label}"`);
-      recordAutoClick(label);
+      geminiUserscript.log(`auto-allowed action: "${currentLabel}"`);
+      recordAutoClick(currentLabel);
     } catch {
       try {
         btn.click();
-        recordAutoClick(label);
+        recordAutoClick(currentLabel);
       } catch {}
     }
   }, config.clickDelayMs);

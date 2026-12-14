@@ -199,6 +199,20 @@ func (ts *TokenSink) ClearAccount(accountKey string) {
 	}
 }
 
+// AccountKey returns the currently held account key (empty when signed out).
+func (ts *TokenSink) AccountKey() string {
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	return ts.accountKey
+}
+
+// SetSeq returns the monotonic token/account mutation sequence number.
+func (ts *TokenSink) SetSeq() uint64 {
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	return ts.setSeq
+}
+
 // MarkInvalid clears the current bearer token after an UNAUTHENTICATED RPC response
 // and requests a fresh token from the shell.
 func (ts *TokenSink) MarkInvalid() {

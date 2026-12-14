@@ -153,14 +153,12 @@ function register(ipc, authorized) {
   });
   ipc.handleIpc('settings:enhanced-set-policy',async(ev,p)=>{
     if(!guard(ev)||!host||typeof host.setPolicy!=='function'||!p||typeof p!=='object') return false;
-    const res=await host.setPolicy({
-      commandSandbox:!!p.commandSandbox,
-      restrictFileTools:p.restrictFileTools!==false,
-      browserTools:!!p.browserTools,
-      browserScriptTools:!!p.browserScriptTools,
-      useAntigravityMcp:!!p.useAntigravityMcp,
-      fileBackups:!!p.fileBackups,
-    });
+    const patchObj={};
+    for(const k of ['commandSandbox','restrictFileTools','browserTools','browserScriptTools','useAntigravityMcp','fileBackups']){
+      if(typeof p[k]==='boolean') patchObj[k]=p[k];
+    }
+    if(Object.keys(patchObj).length===0) return false;
+    const res=await host.setPolicy(patchObj);
     return !!res;
   });
   ipc.handleIpc('settings:enhanced-attach',async(ev,folder)=>{

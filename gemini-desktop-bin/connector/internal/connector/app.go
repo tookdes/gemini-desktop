@@ -217,6 +217,7 @@ func NewApp(opts Options) (*App, error) {
 		Opener:      rpcClient.ExecuteRemoteTools,
 		DeviceID:    app.getDeviceID,
 		AuthState:   app.tokens.State,
+		AuthGen:     app.tokens.SetSeq,
 		OnAuthError: app.tokens.MarkInvalid,
 		OnNeedToken: app.tokens.RequestRefreshIfExpired,
 		OnSessionEnd: func(chatID string) {
@@ -240,6 +241,7 @@ func NewApp(opts Options) (*App, error) {
 	app.registrar = NewDeviceRegistrar(RegistrarConfig{
 		HasDeviceID:   func() bool { return app.getDeviceID() != "" },
 		HasValidToken: app.tokens.HasValidToken,
+		AuthGen:       app.tokens.SetSeq,
 		RegisterFn:    app.registerDeviceOnce,
 		OnRegistered: func(reason string) {
 			if reason == "capabilities_changed" && sessMgr != nil {

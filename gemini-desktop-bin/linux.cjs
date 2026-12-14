@@ -97,10 +97,20 @@ function setAutostart(enabled) {
   const filename = autostartFile();
   try {
     if (enabled) {
+      const appImage = typeof process.env.APPIMAGE === 'string' && process.env.APPIMAGE.trim()
+        ? process.env.APPIMAGE.trim()
+        : '';
+      const targetExec = appImage && fs.existsSync(appImage) ? appImage : '/usr/bin/gemini-desktop';
+      if (!fs.existsSync(targetExec)) {
+        return false;
+      }
+      const escapedExec = /[\s"\\]/.test(targetExec)
+        ? `"${targetExec.replace(/([\\"$`])/g, '\\$1')}"`
+        : targetExec;
       fs.mkdirSync(path.dirname(filename), {recursive: true});
       const temporary = `${filename}.${process.pid}.tmp`;
       fs.writeFileSync(temporary, '[Desktop Entry]\nType=Application\nName=Gemini\n' +
-        'Exec=/usr/bin/gemini-desktop --hide\nTryExec=/usr/bin/gemini-desktop\n' +
+        `Exec=${escapedExec} --hide\nTryExec=${targetExec}\n` +
         'Icon=gemini-desktop\nTerminal=false\nX-GNOME-Autostart-enabled=true\n', {mode: 0o600});
       fs.renameSync(temporary, filename);
     } else {
@@ -153,10 +163,11 @@ function findMainWebContents() {
   const fromAllMain = allWcs.find(wc => isGeminiMainPageUrl(wc.getURL?.()));
   if (fromAllMain) return fromAllMain;
 
-  const fromAllGemini = allWcs.find(wc => String(wc.getURL?.() || '').startsWith('https://gemini.google.com/'));
-  if (fromAllGemini) return fromAllGemini;
+  const fromMainChild = childWcs.find(wc => wc.getType?.() !== 'devtools' && !isInternalOverlayUrl(wc.getURL?.()));
+  if (fromMainChild) return fromMainChild;
 
-  return childWcs.find(wc => wc.getType?.() !== 'devtools' && !isInternalOverlayUrl(wc.getURL?.())) || null;
+  const fromAllGemini = allWcs.find(wc => String(wc.getURL?.() || '').startsWith('https://gemini.google.com/'));
+  return fromAllGemini || null;
 }
 
 function isDevToolsMenuEnabled() {
@@ -301,7 +312,7 @@ function buildRenderThrottleBootstrap(unfocusedRafIntervalMs = UNFOCUSED_RAF_INT
   const CSS_TEXT = [
     'thinking-dots-animation, .thinking-dots-animation { contain: layout paint; will-change: transform; }',
     'gem-icon.spinning, .badge-icon.in-progress.spinning { will-change: transform; }',
-    'html.' + UNFOCUSED_CLASS + ' *, html.' + UNFOCUSED_CLASS + ' *::before, html.' + UNFOCUSED_CLASS + ' *::after { animation-play-state: paused !important; }',
+    'html.' + UNFOCUSED_CLASS + ' thinking-dots-animation, html.' + UNFOCUSED_CLASS + ' .thinking-dots-animation, html.' + UNFOCUSED_CLASS + ' gem-icon.spinning, html.' + UNFOCUSED_CLASS + ' .badge-icon.in-progress.spinning, html.' + UNFOCUSED_CLASS + ' mat-spinner, html.' + UNFOCUSED_CLASS + ' .mdc-circular-progress, html.' + UNFOCUSED_CLASS + ' .mdc-linear-progress { animation-play-state: paused !important; }',
   ].join('\\n');
 
   function ensureStyle() {
@@ -769,11 +780,10 @@ function registerMainShortcut() {
   if (prev && prev.accel === nextAccel && prev.registered && (!nextAccel || globalShortcut.isRegistered(nextAccel))) {
     return;
   }
-  if (mainShortcut) globalShortcut.unregister(mainShortcut);
-  mainShortcut = nextAccel;
-  let registered = !mainShortcut;
+  if (prev?.registered && mainShortcut) globalShortcut.unregister(mainShortcut);
+  let registered = !nextAccel;
   try {
-    if (mainShortcut) registered = globalShortcut.register(mainShortcut, () => {
+    if (nextAccel) registered = globalShortcut.register(nextAccel, () => {
       if (suppressShortcut()) return;
       const win = mainWindow();
       emit({cmd: win?.isVisible() && win.isFocused() ? 'HIDE' : 'SHOW'});
@@ -781,7 +791,8 @@ function registerMainShortcut() {
   } catch (error) {
     console.error('[linux] Cannot register shortcut:', error.message);
   }
-  shortcutState.main = {accel: mainShortcut, registered};
+  mainShortcut = registered ? nextAccel : null;
+  shortcutState.main = {accel: nextAccel, registered};
   emit({cmd: 'HOTKEY_STATUS', slot: 'main', shortcut, registered, error: registered ? null : 'REGISTRATION_FAILED'});
 }
 
@@ -798,12 +809,11 @@ function registerStcShortcut() {
   if (prev && prev.accel === nextAccel && prev.registered && (!nextAccel || globalShortcut.isRegistered(nextAccel))) {
     return;
   }
-  if (stcShortcut) globalShortcut.unregister(stcShortcut);
-  stcShortcut = nextAccel;
-  let registered = !stcShortcut;
-  if (stcShortcut) {
+  if (prev?.registered && stcShortcut) globalShortcut.unregister(stcShortcut);
+  let registered = !nextAccel;
+  if (nextAccel) {
     try {
-      registered = globalShortcut.register(stcShortcut, () => {
+      registered = globalShortcut.register(nextAccel, () => {
         if (!suppressShortcut()) emit({cmd: 'STC_TRIGGER'});
       });
       if (!registered) console.error('[linux] Cannot register Speak to Window shortcut');
@@ -811,7 +821,8 @@ function registerStcShortcut() {
       console.error('[linux] Cannot register Speak to Window shortcut:', error.message);
     }
   }
-  shortcutState.stc = {accel: stcShortcut, registered};
+  stcShortcut = registered ? nextAccel : null;
+  shortcutState.stc = {accel: nextAccel, registered};
   emit({cmd: 'HOTKEY_STATUS', slot: 'stc', shortcut, registered, error: registered ? null : 'REGISTRATION_FAILED'});
 }
 
@@ -829,12 +840,11 @@ function registerMinichatShortcut() {
   if (prev && prev.enabled === enabled && prev.accel === nextAccel && prev.registered && (!nextAccel || globalShortcut.isRegistered(nextAccel))) {
     return;
   }
-  if (minichatShortcut) globalShortcut.unregister(minichatShortcut);
-  minichatShortcut = nextAccel;
-  let registered = !minichatShortcut;
-  if (minichatShortcut) {
+  if (prev?.registered && minichatShortcut) globalShortcut.unregister(minichatShortcut);
+  let registered = !nextAccel;
+  if (nextAccel) {
     try {
-      registered = globalShortcut.register(minichatShortcut, () => {
+      registered = globalShortcut.register(nextAccel, () => {
         if (!suppressShortcut()) emit({cmd: 'MINICHAT_TRIGGER'});
       });
       if (!registered) console.error('[linux] Cannot register Mini chat shortcut');
@@ -842,7 +852,8 @@ function registerMinichatShortcut() {
       console.error('[linux] Cannot register Mini chat shortcut:', error.message);
     }
   }
-  shortcutState.minichat = {enabled, accel: minichatShortcut, registered};
+  minichatShortcut = registered ? nextAccel : null;
+  shortcutState.minichat = {enabled, accel: nextAccel, registered};
   emit({cmd: 'HOTKEY_STATUS', slot: 'minichat', shortcut, registered, error: registered ? null : 'REGISTRATION_FAILED'});
 }
 
@@ -1910,9 +1921,7 @@ async function captureWindowSource(exposedId) {
       console.warn('[linux] window_capture: Wayland capture failed:', err?.message || err);
       throw new Error('Failed to capture window.');
     }
-    const matched =
-      sources.find(s => s.id === entry.rawId && nativeImageToDataUrl(s.thumbnail)) ||
-      sources.find(s => nativeImageToDataUrl(s.thumbnail));
+    const matched = sources.find(s => s.id === entry.rawId && nativeImageToDataUrl(s.thumbnail));
     const png = nativeImageToDataUrl(matched?.thumbnail);
     if (!png) {
       throw new Error('Window is no longer available.');

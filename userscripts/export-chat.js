@@ -1022,20 +1022,55 @@ function nodeToMarkdown(node, ctx = {}) {
 }
 
 function normalizeMarkdown(raw) {
-  return String(raw || '')
-    .replace(/\r\n/g, '\n')
-    .replace(/[ \t]+\n/g, '\n')
-    .replace(/\n{3,}/g, '\n\n')
-    .trim();
+  const normalized = String(raw || '').replace(/\r\n/g, '\n');
+  const lines = normalized.split('\n');
+  const out = [];
+  let inFence = false;
+  let fenceChar = '';
+  let fenceLen = 0;
+  let blankRun = 0;
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const fenceMatch = line.match(/^ {0,3}(`{3,}|~{3,})/);
+    if (!inFence && fenceMatch) {
+      inFence = true;
+      fenceChar = fenceMatch[1][0];
+      fenceLen = fenceMatch[1].length;
+      blankRun = 0;
+      out.push(line.replace(/[ \t]+$/, ''));
+      continue;
+    }
+    if (inFence) {
+      out.push(line);
+      const closeMatch = line.match(/^ {0,3}(`{3,}|~{3,})[ \t]*$/);
+      if (closeMatch && closeMatch[1][0] === fenceChar && closeMatch[1].length >= fenceLen) {
+        inFence = false;
+        fenceChar = '';
+        fenceLen = 0;
+      }
+      continue;
+    }
+    const trimmed = line.replace(/[ \t]+$/, '');
+    if (trimmed === '') {
+      blankRun++;
+      if (blankRun <= 1) out.push('');
+    } else {
+      blankRun = 0;
+      out.push(trimmed);
+    }
+  }
+  return out.join('\n').trim();
 }
 
 function stripLeadingUserPrefix(text) {
-  return String(text || '').replace(/^(You said|你说|你說)\s*[:：]?\s*\n?/i, '').trim();
+  return String(text || '').replace(/^(You said|你说|你說)\s*[:：]?\s*\n/i, '').trim();
 }
 
 function extractUserMessage(el) {
   const lines = typeof el.querySelectorAll === 'function' ? [...el.querySelectorAll('.query-text-line')] : [];
   let text = '';
+  let fromFallbackRoot = false;
   if (lines.length > 0) {
     text = lines.map(l => getCleanText(l).trimEnd()).join('\n').trim();
   } else {
@@ -1044,9 +1079,12 @@ function extractUserMessage(el) {
       text = normalizeMarkdown(nodeToMarkdown(qt));
     } else {
       text = normalizeMarkdown(nodeToMarkdown(el));
+      fromFallbackRoot = true;
     }
   }
-  text = stripLeadingUserPrefix(text);
+  if (fromFallbackRoot) {
+    text = stripLeadingUserPrefix(text);
+  }
 
   const attachments = [];
   const seenAtt = new Set();
@@ -1766,8 +1804,22 @@ function openModal() {
   const footer = document.createElement('div');
   footer.className = 'gdu-export-footer';
 
+  const openedPathname = location.pathname;
+  function getLatestData() {
+    if (location.pathname === openedPathname && typeof collectConversation === 'function') {
+      try {
+        const fresh = collectConversation();
+        if (fresh && Array.isArray(fresh.messages) && fresh.messages.length > 0) {
+          return fresh;
+        }
+      } catch {}
+    }
+    return data;
+  }
+
   copyBtn.addEventListener('click', async () => {
-    const payload = buildPayload(data, getActivePrefs());
+    const latest = getLatestData();
+    const payload = buildPayload(latest, getActivePrefs());
     const ok = await copyToClipboard(payload.content);
     closeModal();
     showToast(ok ? tr('toast_copied') : tr('toast_copy_failed'));
@@ -1789,8 +1841,9 @@ function openModal() {
   exportBtn.disabled = !hasMessages;
   exportBtn.addEventListener('click', () => {
     try {
-      const payload = buildPayload(data, getActivePrefs());
-      const filename = buildFilename(data.title, payload.ext);
+      const latest = getLatestData();
+      const payload = buildPayload(latest, getActivePrefs());
+      const filename = buildFilename(latest.title, payload.ext);
       downloadFile(payload.content, filename, payload.mime);
       closeModal();
       showToast(tr('toast_exported', filename));

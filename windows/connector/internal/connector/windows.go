@@ -196,16 +196,13 @@ func newWindowsConnector(stateDir string, logger *log.Logger) (*windowsConnector
 	}
 	w.rpcClient = rpcClient
 
-	opener := newWindowsStreamOpener(rpcClient.ExecuteRemoteTools, rpcClient.Close, func() {
-		if w.registrar != nil {
-			w.registrar.Trigger("stream_retry")
-		}
-	}, logger)
+	opener := newWindowsStreamOpener(rpcClient.ExecuteRemoteTools, rpcClient.Close, nil, logger)
 
 	w.sessions = NewSessionManager(SessionManagerConfig{
 		Opener:        opener.Open,
 		DeviceID:      w.getDeviceID,
 		AuthState:     w.tokens.State,
+		AuthGen:       w.tokens.SetSeq,
 		OnAuthError:   w.tokens.MarkInvalid,
 		OnNeedToken:   w.tokens.RequestRefreshIfExpired,
 		OnSessionEnd: func(chatID string) {
@@ -229,11 +226,16 @@ func newWindowsConnector(stateDir string, logger *log.Logger) (*windowsConnector
 	w.registrar = NewDeviceRegistrar(RegistrarConfig{
 		HasDeviceID:   func() bool { return w.getDeviceID() != "" },
 		HasValidToken: w.tokens.HasValidToken,
+		AuthGen:       w.tokens.SetSeq,
 		RegisterFn:    w.registerDeviceWithStatus,
 		OnRegistered: func(reason string) {
 			w.notifyStatus("registered")
-			if reason == "capabilities_changed" && sessMgr != nil {
-				sessMgr.ReconnectAll(reason)
+			if sessMgr != nil {
+				if reason == "capabilities_changed" {
+					sessMgr.ReconnectAll(reason)
+				} else {
+					sessMgr.RetryFailed("registered")
+				}
 			}
 		},
 		OnAuthError: w.tokens.MarkInvalid,
@@ -291,15 +293,18 @@ func newWindowsConnector(stateDir string, logger *log.Logger) (*windowsConnector
 			w.tokens.Set(accessToken, expiresAtMs, accountKey)
 		},
 		OnClearAccount: func(accountKey string) bool {
+			wasActive := w.tokens.AccountKey() == accountKey
 			w.tokens.ClearAccount(accountKey)
 			if sessMgr != nil {
 				sessMgr.AbortAccountAndWait(accountKey)
 			}
-			if w.mcp != nil {
-				w.mcp.CloseAll()
-			}
-			if w.browser != nil {
-				w.browser.CloseAll()
+			if wasActive {
+				if w.mcp != nil {
+					w.mcp.CloseAll()
+				}
+				if w.browser != nil {
+					w.browser.CloseAll()
+				}
 			}
 			if w.folders != nil {
 				return w.folders.ClearAccount(accountKey)
@@ -320,6 +325,7 @@ func newWindowsConnector(stateDir string, logger *log.Logger) (*windowsConnector
 			return p.CommandSandbox, p.RestrictFileTools
 		},
 		OnSetSandboxPolicy: func(commandSandbox, restrictFileTools *bool) (bool, bool, bool, error) {
+			prev := w.sandboxPolicy.Policy()
 			next, err := w.sandboxPolicy.Update(commandSandbox, restrictFileTools)
 			if err != nil {
 				return false, false, false, err
@@ -328,7 +334,7 @@ func newWindowsConnector(stateDir string, logger *log.Logger) (*windowsConnector
 			if w.ipcServer != nil {
 				w.ipcServer.NotifyFoldersChanged("")
 			}
-			if restrictFileTools != nil {
+			if prev.RestrictFileTools != next.RestrictFileTools {
 				if w.registrar != nil {
 					w.registrar.TriggerImmediate("capabilities_changed")
 				}
@@ -340,6 +346,7 @@ func newWindowsConnector(stateDir string, logger *log.Logger) (*windowsConnector
 			return p.BrowserTools, p.BrowserScriptTools
 		},
 		OnSetBrowserPolicy: func(browserTools, browserScriptTools *bool) (bool, bool, error) {
+			prev := w.sandboxPolicy.Policy()
 			next, err := w.sandboxPolicy.UpdateAll(nil, nil, browserTools, browserScriptTools)
 			if err != nil {
 				return false, false, err
@@ -350,8 +357,10 @@ func newWindowsConnector(stateDir string, logger *log.Logger) (*windowsConnector
 			if next.BrowserTools && w.browser != nil {
 				w.browser.InvalidateProbeCache()
 			}
-			if w.registrar != nil {
-				w.registrar.TriggerImmediate("capabilities_changed")
+			if prev.BrowserTools != next.BrowserTools || prev.BrowserScriptTools != next.BrowserScriptTools {
+				if w.registrar != nil {
+					w.registrar.TriggerImmediate("capabilities_changed")
+				}
 			}
 			return next.BrowserTools, next.BrowserScriptTools, nil
 		},

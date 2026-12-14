@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -27,8 +28,9 @@ const (
 	maxNoActiveSessionRetries = 2
 	maxToolBatchConcurrency   = 8
 
-	maxToolLogFieldBytes = 160
-	maxToolLogTotalBytes = 512
+	maxToolLogFieldBytes    = 160
+	maxToolLogTotalBytes    = 512
+	defaultHandshakeTimeout = 20 * time.Second
 )
 
 // StreamOpener opens an ExecuteRemoteTools bidirectional stream.
@@ -55,6 +57,7 @@ type SessionManager struct {
 	opener             StreamOpener
 	deviceID           func() string
 	authState          func() (acctKey string, acctSeq uint64, valid bool)
+	authGen            func() uint64
 	onAuthError        func()
 	onNeedToken        func()
 	onSessionEnd       func(chatID string)
@@ -64,6 +67,7 @@ type SessionManager struct {
 	removeGrace        time.Duration
 	noActiveRetries    int
 	noActiveRetryDelay time.Duration
+	handshakeTimeout   time.Duration
 	now                func() time.Time
 	log                *log.Logger
 
@@ -84,6 +88,7 @@ type SessionManagerConfig struct {
 	Opener             StreamOpener
 	DeviceID           func() string
 	AuthState          func() (string, uint64, bool)
+	AuthGen            func() uint64
 	OnAuthError        func()
 	OnNeedToken        func()
 	OnSessionEnd       func(chatID string)
@@ -93,6 +98,7 @@ type SessionManagerConfig struct {
 	RemoveGrace        time.Duration
 	NoActiveRetries    int
 	NoActiveRetryDelay time.Duration
+	HandshakeTimeout   time.Duration
 	Now                func() time.Time
 	Logger             *log.Logger
 }
@@ -119,6 +125,10 @@ func NewSessionManager(cfg SessionManagerConfig) *SessionManager {
 	if noActiveRetryDelay <= 0 {
 		noActiveRetryDelay = noActiveSessionRetryDelay
 	}
+	handshakeTimeout := cfg.HandshakeTimeout
+	if handshakeTimeout == 0 {
+		handshakeTimeout = defaultHandshakeTimeout
+	}
 	nowFn := cfg.Now
 	if nowFn == nil {
 		nowFn = time.Now
@@ -127,6 +137,7 @@ func NewSessionManager(cfg SessionManagerConfig) *SessionManager {
 		opener:             cfg.Opener,
 		deviceID:           cfg.DeviceID,
 		authState:          cfg.AuthState,
+		authGen:            cfg.AuthGen,
 		onAuthError:        cfg.OnAuthError,
 		onNeedToken:        cfg.OnNeedToken,
 		onSessionEnd:       cfg.OnSessionEnd,
@@ -136,6 +147,7 @@ func NewSessionManager(cfg SessionManagerConfig) *SessionManager {
 		removeGrace:        removeGrace,
 		noActiveRetries:    noActiveRetries,
 		noActiveRetryDelay: noActiveRetryDelay,
+		handshakeTimeout:   handshakeTimeout,
 		now:                nowFn,
 		log:                logger,
 		active:             make(map[string]*managedSession),
@@ -493,6 +505,7 @@ func (sm *SessionManager) Wait() {
 func (sm *SessionManager) runLoop(ctx context.Context, sess *managedSession, devID string) {
 	defer sm.wg.Done()
 	defer close(sess.done)
+	defer sess.cancel()
 	handoff := false
 	defer func() {
 		sm.mu.Lock()
@@ -514,6 +527,10 @@ func (sm *SessionManager) runLoop(ctx context.Context, sess *managedSession, dev
 	for {
 		if ctx.Err() != nil {
 			return
+		}
+		var startGen uint64
+		if sm.authGen != nil {
+			startGen = sm.authGen()
 		}
 		completed, connected, noActive, err := sm.runSingleStream(ctx, sess, devID)
 		if completed {
@@ -554,7 +571,7 @@ func (sm *SessionManager) runLoop(ctx context.Context, sess *managedSession, dev
 		}
 		if err != nil {
 			sm.log.Printf("[connector] Session %s stream error: %v", sess.key, err)
-			if rpc.IsAuthError(err) && sm.onAuthError != nil {
+			if rpc.IsAuthError(err) && sm.onAuthError != nil && (sm.authGen == nil || sm.authGen() == startGen) {
 				sm.onAuthError()
 			}
 		}
@@ -577,19 +594,42 @@ func (sm *SessionManager) runSingleStream(ctx context.Context, sess *managedSess
 	}
 	defer stream.Close()
 
+	var handshakeTimedOut atomic.Bool
+	var handshakeTimer *time.Timer
+	if sm.handshakeTimeout > 0 {
+		handshakeTimer = time.AfterFunc(sm.handshakeTimeout, func() {
+			handshakeTimedOut.Store(true)
+			_ = stream.Close()
+		})
+		defer handshakeTimer.Stop()
+	}
+
 	if err := stream.Send(&proto.ExecuteRemoteToolsRequest{
 		Connect: &proto.RemoteToolConnectRequest{
 			SessionRoutingKey: sess.key,
 			DeviceID:          devID,
 		},
 	}); err != nil {
+		if handshakeTimedOut.Load() {
+			return false, false, false, fmt.Errorf("handshake timeout sending connect: %w", err)
+		}
 		return false, false, false, fmt.Errorf("send connect: %w", err)
 	}
 	sm.log.Printf("[connector] Session %s connected. Waiting for tool calls...", sess.key)
 
+	firstFrame := true
 	for {
 		resp, err := stream.Recv()
+		if firstFrame {
+			firstFrame = false
+			if handshakeTimer != nil {
+				handshakeTimer.Stop()
+			}
+		}
 		if err != nil {
+			if handshakeTimedOut.Load() {
+				return false, connected, false, fmt.Errorf("handshake timeout waiting for initial server frame")
+			}
 			if errors.Is(err, io.EOF) {
 				sm.log.Printf("[connector] Session %s server closed the stream.", sess.key)
 				return false, connected, false, nil
@@ -648,7 +688,19 @@ func (sm *SessionManager) executeFunctionCalls(ctx context.Context, execCtx tool
 		return nil
 	}
 
+	canceledResp := func(fc *proto.FunctionCall) *proto.FunctionResponse {
+		rs, _ := proto.RobinStructFromMap(map[string]any{"error": "session canceled"})
+		return &proto.FunctionResponse{
+			Name:     fc.Name,
+			ID:       fc.ID,
+			Response: rs,
+		}
+	}
+
 	runOne := func(fc *proto.FunctionCall) *proto.FunctionResponse {
+		if ctx.Err() != nil {
+			return canceledResp(fc)
+		}
 		var args map[string]any
 		if fc.Args != nil {
 			args = fc.Args.AsMap()
@@ -674,6 +726,12 @@ func (sm *SessionManager) executeFunctionCalls(ctx context.Context, execCtx tool
 
 	responses := make([]*proto.FunctionResponse, len(valid))
 	for i := 0; i < len(valid); {
+		if ctx.Err() != nil {
+			for k := i; k < len(valid); k++ {
+				responses[k] = canceledResp(valid[k])
+			}
+			break
+		}
 		if !tools.IsParallelSafeTool(valid[i].Name) {
 			responses[i] = runOne(valid[i])
 			i++
@@ -697,7 +755,12 @@ func (sm *SessionManager) executeFunctionCalls(ctx context.Context, execCtx tool
 				wg.Add(1)
 				go func(pos int, fc *proto.FunctionCall) {
 					defer wg.Done()
-					sem <- struct{}{}
+					select {
+					case <-ctx.Done():
+						responses[pos] = canceledResp(fc)
+						return
+					case sem <- struct{}{}:
+					}
 					defer func() { <-sem }()
 					responses[pos] = runOne(fc)
 				}(idx, valid[idx])

@@ -99,6 +99,7 @@ type DeviceRegistrar struct {
 	retryMax      time.Duration
 	hasDeviceID   func() bool
 	hasValidToken func() bool
+	authGen       func() uint64
 	registerFn    func(context.Context) error
 	onRegistered  func(reason string)
 	onAuthError   func()
@@ -121,6 +122,7 @@ type RegistrarConfig struct {
 	RetryMax      time.Duration
 	HasDeviceID   func() bool
 	HasValidToken func() bool
+	AuthGen       func() uint64
 	RegisterFn    func(context.Context) error
 	OnRegistered  func(reason string)
 	OnAuthError   func()
@@ -157,6 +159,7 @@ func NewDeviceRegistrar(cfg RegistrarConfig) *DeviceRegistrar {
 		retryMax:      retryMax,
 		hasDeviceID:   cfg.HasDeviceID,
 		hasValidToken: cfg.HasValidToken,
+		authGen:       cfg.AuthGen,
 		registerFn:    cfg.RegisterFn,
 		onRegistered:  cfg.OnRegistered,
 		onAuthError:   cfg.OnAuthError,
@@ -300,11 +303,20 @@ func (r *DeviceRegistrar) attempt(ctx context.Context, retryDelay *time.Duration
 		return
 	}
 
+	var startGen uint64
+	if r.authGen != nil {
+		startGen = r.authGen()
+	}
 	callCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	err := r.registerFn(callCtx)
 	cancel()
+	staleAuth := r.authGen != nil && r.authGen() != startGen
 
 	if err == nil {
+		if staleAuth {
+			r.log.Printf("[connector] RegisterDevice succeeded (%s) for superseded auth generation; ignoring.", reason)
+			return
+		}
 		r.mu.Lock()
 		if r.triggerSeq == seq {
 			r.pending = false
@@ -323,7 +335,7 @@ func (r *DeviceRegistrar) attempt(ctx context.Context, retryDelay *time.Duration
 		return
 	}
 	r.log.Printf("[connector] RegisterDevice failed (%s): %v", reason, err)
-	if rpc.IsAuthError(err) && r.onAuthError != nil {
+	if rpc.IsAuthError(err) && r.onAuthError != nil && !staleAuth {
 		r.onAuthError()
 	}
 

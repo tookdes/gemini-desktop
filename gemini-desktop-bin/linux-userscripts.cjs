@@ -426,6 +426,15 @@ ${script.source}
     if (typeof __ret === 'function') {
       __cleanups.push(__ret);
     }
+    if (__reg && __reg.loaded && __reg.loaded[__id] !== __entry) {
+      while (__cleanups.length > 0) {
+        const fn = __cleanups.pop();
+        if (typeof fn === 'function') {
+          try { fn(); } catch {}
+        }
+      }
+      return {ok: true, error: null};
+    }
     __entry.status = 'active';
     __entry.error = null;
     return {ok: true, error: null};
@@ -529,7 +538,7 @@ function createUserscriptsManager(deps = {}) {
     const devToolsEnvForced = isTruthyEnvValue(env.GEMINI_SHOW_DEVTOOLS);
     const cdpEnvForced = isTruthyEnvValue(env.GEMINI_ENABLE_CDP);
     return {
-      enabled: envForced ? true : raw.enabled,
+      enabled: sessionSafeModeActive ? false : (envForced ? true : raw.enabled),
       savedEnabled: raw.enabled,
       autoReload: raw.autoReload,
       showDevToolsMenu: devToolsEnvForced ? true : raw.showDevToolsMenu,
@@ -540,7 +549,7 @@ function createUserscriptsManager(deps = {}) {
       devToolsEnvForced,
       cdpEnvForced,
       disabledScripts: raw.disabledScripts,
-      enabledBuiltins: raw.enabledBuiltins,
+      enabledBuiltins: sessionSafeModeActive ? [] : raw.enabledBuiltins,
     };
   }
 
@@ -658,8 +667,20 @@ function createUserscriptsManager(deps = {}) {
     return {active: false, source: null, flag: ''};
   }
 
+  let sessionSafeModeActive = false;
+
   function isSafeMode() {
-    return getSafeModeInfo().active;
+    return getSafeModeInfo().active || sessionSafeModeActive;
+  }
+
+  function isSessionSafeMode() {
+    return sessionSafeModeActive;
+  }
+
+  function setSessionSafeMode(active) {
+    sessionSafeModeActive = active === true;
+    notifyStateChanged();
+    return sessionSafeModeActive;
   }
 
   function hasAnyEnabledScripts(cfg = getConfig()) {
@@ -1060,6 +1081,9 @@ function createUserscriptsManager(deps = {}) {
     } catch {}
     if (isStale()) return {ok: true, skipped: true, injected: 0};
 
+    if (activeScripts.length > 0) {
+      wcInjectedScripts.set(wc, {ids: activeScripts.map(s => s.id || s.filename), at: Date.now()});
+    }
     let injected = 0;
     for (const script of activeScripts) {
       if (isStale()) break;
@@ -1133,6 +1157,7 @@ function createUserscriptsManager(deps = {}) {
           };
           syncWatcher();
           notifyStateChanged();
+          void reloadAll({forceReload: true, cleanupWhenDisabled: true}).catch(() => {});
           logger.warn(
             `[userscripts] Renderer exited (${crashGuard.reason}) while scripts were active; paused all userscripts for this session.`
           );
@@ -1394,6 +1419,8 @@ function createUserscriptsManager(deps = {}) {
     disableAllScripts,
     getSafeModeInfo,
     isSafeMode,
+    isSessionSafeMode,
+    setSessionSafeMode,
     hasAnyEnabledScripts,
     isDevToolsMenuEnabled,
     onDevToolsMenuChanged,

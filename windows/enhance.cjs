@@ -498,23 +498,11 @@ function install(electron, options = {}) {
       return {active: true, forced: true};
     }
     if (want === sessionSafeMode.active) return {active: sessionSafeMode.active, forced: false};
-    if (want) {
-      try {
-        sessionSafeMode.snapshot = manager.loadRawConfig();
-      } catch {
-        sessionSafeMode.snapshot = null;
-      }
-      sessionSafeMode.active = true;
-      manager.applyConfigPatch({disableAll: true});
-    } else {
-      const snapshot = sessionSafeMode.snapshot;
-      sessionSafeMode.active = false;
-      sessionSafeMode.snapshot = null;
-      if (snapshot) {
-        try {
-          manager.saveConfig(snapshot);
-        } catch {}
-      }
+    sessionSafeMode.active = want;
+    if (typeof manager.setSessionSafeMode === 'function') {
+      manager.setSessionSafeMode(want);
+    }
+    if (!want) {
       manager.applyConfigPatch({resumeCrashGuard: true});
     }
     try {
@@ -528,7 +516,7 @@ function install(electron, options = {}) {
 
   function getMenuSnapshot() {
     const cfg = manager.getConfig();
-    const enabledSet = new Set(cfg.enabledBuiltins || []);
+    const enabledSet = new Set(sessionSafeMode.active ? [] : (cfg.enabledBuiltins || []));
     const safeInfo = manager.getSafeModeInfo();
     return {
       builtins: BUILTIN_SCRIPTS.map(meta => ({filename: meta.filename, enabled: enabledSet.has(meta.filename)})),
@@ -542,7 +530,7 @@ function install(electron, options = {}) {
     const locale = normalizeLocale(ctx.locale || options.locale || 'zh');
     const L = LABELS[locale] || LABELS.zh;
     const cfg = manager.getConfig();
-    const enabledSet = new Set(cfg.enabledBuiltins || []);
+    const enabledSet = new Set(sessionSafeMode.active ? [] : (cfg.enabledBuiltins || []));
     const wc = ctx.webContents || (ctx.window && ctx.window.webContents) || null;
     const params = ctx.params || {};
     const items = [];

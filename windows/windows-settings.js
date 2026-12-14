@@ -52,47 +52,71 @@
         ctrl.id=row.id;
         if(row.type==='select'){for(const [v,t] of row.opt){const o=document.createElement('option');o.value=v;o.textContent=t;ctrl.append(o);}}
         else{ctrl.type='checkbox';}
-        ctrl.addEventListener('change',()=>{syncDependentControls();void applyPolicy();});
+        ctrl.disabled=true;
+        ctrl.addEventListener('change',()=>{
+          if(!policyLoaded)return;
+          syncDependentControls();
+          const patch={};
+          if(row.id==='ge-pol-cmd') patch.commandSandbox=ctrl.checked;
+          else if(row.id==='ge-pol-fs') patch.restrictFileTools=ctrl.value==='1';
+          else if(row.id==='ge-pol-backups') patch.fileBackups=ctrl.checked;
+          else if(row.id==='ge-pol-browser'){
+            patch.browserTools=ctrl.checked;
+            if(!ctrl.checked) patch.browserScriptTools=false;
+          }
+          else if(row.id==='ge-pol-bscripts') patch.browserScriptTools=ctrl.checked;
+          else if(row.id==='ge-pol-mcp') patch.useAntigravityMcp=ctrl.checked;
+          void applyPolicy(patch);
+        });
         wrap.append(label,ctrl);
         if(row.desc){const d=document.createElement('p');d.textContent=row.desc;wrap.append(d);}
         policyBox.append(wrap);
       }
       box.after(policyBox);
+      const policyIds=['ge-pol-cmd','ge-pol-fs','ge-pol-backups','ge-pol-browser','ge-pol-bscripts','ge-pol-mcp'];
+      let policyLoaded=false;
+      function setPolicyControlsDisabled(dis){
+        for(const id of policyIds){const n=el(id);if(n)n.disabled=dis;}
+      }
       function syncDependentControls(){
+        if(!policyLoaded){setPolicyControlsDisabled(true);return;}
+        setPolicyControlsDisabled(false);
         const browserEl=el('ge-pol-browser');
         const scriptsEl=el('ge-pol-bscripts');
         if(browserEl && scriptsEl){
           scriptsEl.disabled=!browserEl.checked;
         }
       }
-      async function applyPolicy(){
-        if(typeof api.setPolicy!=='function')return;
-        const restrict=el('ge-pol-fs').value==='1';
-        currentRestrictFiles=restrict;
-        await api.setPolicy({
-          commandSandbox:el('ge-pol-cmd').checked,
-          restrictFileTools:restrict,
-          fileBackups:el('ge-pol-backups').checked,
-          browserTools:el('ge-pol-browser').checked,
-          browserScriptTools:el('ge-pol-bscripts').checked,
-          useAntigravityMcp:el('ge-pol-mcp').checked,
-        });
-        await loadPolicy();
+      async function applyPolicy(patch){
+        if(!policyLoaded||typeof api.setPolicy!=='function'||!patch||!Object.keys(patch).length)return;
+        if(typeof patch.restrictFileTools==='boolean') currentRestrictFiles=patch.restrictFileTools;
+        setPolicyControlsDisabled(true);
+        try{
+          await api.setPolicy(patch);
+        }finally{
+          await loadPolicy();
+        }
       }
       async function loadPolicy(){
         if(typeof api.getPolicy!=='function')return;
-        const p=await api.getPolicy();
-        if(!p)return;
-        currentRestrictFiles=p.restrictFileTools!==false;
-        el('ge-pol-cmd').checked=!!p.commandSandbox;
-        el('ge-pol-fs').value=currentRestrictFiles?'1':'0';
-        el('ge-pol-backups').checked=!!p.fileBackups;
-        el('ge-pol-browser').checked=!!p.browserTools;
-        el('ge-pol-bscripts').checked=!!p.browserScriptTools;
-        el('ge-pol-mcp').checked=!!p.useAntigravityMcp;
-        syncDependentControls();
+        try{
+          const p=await api.getPolicy();
+          if(!p){syncDependentControls();return;}
+          policyLoaded=true;
+          currentRestrictFiles=p.restrictFileTools!==false;
+          el('ge-pol-cmd').checked=!!p.commandSandbox;
+          el('ge-pol-fs').value=currentRestrictFiles?'1':'0';
+          el('ge-pol-backups').checked=!!p.fileBackups;
+          el('ge-pol-browser').checked=!!p.browserTools;
+          el('ge-pol-bscripts').checked=!!p.browserScriptTools;
+          el('ge-pol-mcp').checked=!!p.useAntigravityMcp;
+          syncDependentControls();
+        }catch{syncDependentControls();}
       }
+      policyBox._reloadPolicy=()=>{if(!policyLoaded)void loadPolicy();};
       void loadPolicy();
+    } else if(typeof el('ge-policy')?._reloadPolicy==='function'){
+      el('ge-policy')._reloadPolicy();
     }
     let title,detail;
     const live=lastSnapshot?.connectorAvailable===true && s.connected && s.authorized;
@@ -114,6 +138,9 @@
       title='受限文件工具不可用';detail='请检查当前预览版组件。';
     } else if(!lastSnapshot.connectedFolders?.length) {
       title='尚未连接文件夹';detail='点击下方「添加文件夹」，选择一个要交给任务访问的目录。连接后会自动注册并持久保存。';
+    } else if(s.registration!=='registered') {
+      title=`已连接 ${lastSnapshot.connectedFolders.length} 个文件夹 · 正在向 Google 注册`;
+      detail='本地连接器已就绪，正在等待 Google 设备注册完成，注册完成后即可执行任务。';
     } else {
       title=`已连接 ${lastSnapshot.connectedFolders.length} 个文件夹 · 任务可用`;
       detail='直接在对话里使用任务工具即可。文件夹会在重启后自动恢复，无需重新添加。';
@@ -138,7 +165,12 @@
     const [heading,body,hint,button]=box.children;
     if(s.lastTool){
       const ago=Math.max(0,Math.round((Date.now()-s.lastTool.at)/1000));
-      detail+=` 最近一次本机操作：${toolNames[s.lastTool.name]||'操作'} · ${s.lastTool.ok?'成功':'被拒绝或失败'} · ${ago} 秒前。`;
+      const toolOutcome=s.lastTool.status==='background'
+        ? '后台运行中'
+        : (typeof s.lastTool.exitCode==='number' && s.lastTool.exitCode!==0)
+          ? `退出码 ${s.lastTool.exitCode}`
+          : (s.lastTool.ok?'成功':'被拒绝或失败');
+      detail+=` 最近一次本机操作：${toolNames[s.lastTool.name]||'操作'} · ${toolOutcome} · ${ago} 秒前。`;
     }else if(s.latest?.enabled)detail+=' 客户端已请求工具，但还没有本机执行记录。';
     button.hidden=!s.consent && !(s.native && s.mode===9 && s.bundled);
     button.dataset.disconnect=String(s.consent);

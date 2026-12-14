@@ -445,15 +445,15 @@ func terminateCommands(toStop []*runningCommand) {
 		rc.mu.Lock()
 		done := rc.completed
 		rc.mu.Unlock()
+		if done {
+			rc.cancel()
+			continue
+		}
 		rc.job.Terminate()
 		if rc.cmd != nil && rc.cmd.Process != nil {
 			killProcessTree(rc.cmd.Process.Pid)
 		}
-		if done {
-			rc.cancel()
-		} else {
-			active = append(active, rc)
-		}
+		active = append(active, rc)
 	}
 	if len(active) == 0 {
 		return

@@ -122,7 +122,7 @@ func main() {
 	var logWriter io.Writer = os.Stderr
 	if rw, rerr := newRotatingFileWriter(filepath.Join(stateDir, "connector.log"), connectorLogMaxBytes, connectorLogBackups); rerr == nil {
 		defer rw.Close()
-		logWriter = io.MultiWriter(os.Stderr, rw)
+		logWriter = rw
 	}
 	logger := log.New(logWriter, "", log.LstdFlags|log.LUTC)
 

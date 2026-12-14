@@ -6,13 +6,14 @@
 // @description:zh-TW 隱藏輸入框下方的推薦開場白，以及模型選擇器裡的 Chat 模式選項。只隱藏，不點擊、不傳送。
 // @target main
 
-(() => {
+return (() => {
   'use strict';
   if (window.top !== window) return;
 
   const STYLE_ID = 'ge-hide-suggestions-style';
   const MARK_ATTR = 'data-ge-hide-suggestions';
   const INTERACTIVE_SELECTOR = 'button,[role="button"],[role="menuitem"],[role="option"],[role="radio"]';
+  const MENU_CONTAINER_SELECTOR = '[role="menu"],[role="listbox"],[role="radiogroup"],.mat-mdc-menu-panel,.cdk-overlay-pane';
   const CHAT_RE = /^(chat|聊天)$/i;
 
   function ensureStyle() {
@@ -37,6 +38,19 @@
     (document.head || document.documentElement).appendChild(style);
   }
 
+  function restoreElement(el) {
+    if (!el || el.getAttribute(MARK_ATTR) !== '1') return;
+    el.style.display = el.dataset.gePrevDisplay || '';
+    if ('gePrevAriaHidden' in el.dataset) {
+      el.setAttribute('aria-hidden', el.dataset.gePrevAriaHidden);
+      delete el.dataset.gePrevAriaHidden;
+    } else {
+      el.removeAttribute('aria-hidden');
+    }
+    delete el.dataset.gePrevDisplay;
+    el.removeAttribute(MARK_ATTR);
+  }
+
   function hideElement(el) {
     if (!el || el.getAttribute(MARK_ATTR) === '1') return;
     el.dataset.gePrevDisplay = el.style.display || '';
@@ -48,15 +62,19 @@
   }
 
   function checkElement(el) {
-    if (!el || el.nodeType !== 1 || el.getAttribute(MARK_ATTR) === '1') return;
+    if (!el || el.nodeType !== 1) return;
+    const inMenu = typeof el.closest === 'function' && Boolean(el.closest(MENU_CONTAINER_SELECTOR));
     const text = (el.textContent || '').trim();
-    if (text && text.length <= 20 && CHAT_RE.test(text)) {
+    const shouldHide = inMenu && text && text.length <= 20 && CHAT_RE.test(text);
+    if (shouldHide) {
       hideElement(el);
+    } else if (el.getAttribute(MARK_ATTR) === '1') {
+      restoreElement(el);
     }
   }
 
   function hideChatOptions(root) {
-    if (!root || root.nodeType !== 1 && root.nodeType !== 9) return;
+    if (!root || (root.nodeType !== 1 && root.nodeType !== 9)) return;
     if (root.nodeType === 1 && typeof root.matches === 'function' && root.matches(INTERACTIVE_SELECTOR)) {
       checkElement(root);
     }
@@ -95,17 +113,24 @@
       for (const node of m.addedNodes) {
         if (node && node.nodeType === 1) scheduleScan(node);
       }
-      if (m.target && m.target.nodeType === 1 && typeof m.target.closest === 'function') {
-        const interactive = m.target.closest(INTERACTIVE_SELECTOR);
+      const targetEl = m.target?.nodeType === 1 ? m.target : m.target?.parentElement;
+      if (targetEl && typeof targetEl.closest === 'function') {
+        const interactive = targetEl.closest(INTERACTIVE_SELECTOR);
         if (interactive) scheduleScan(interactive);
       }
     }
   });
-  observer.observe(document.documentElement || document.body, {childList: true, subtree: true});
+  observer.observe(document.documentElement || document.body, {
+    childList: true,
+    subtree: true,
+    characterData: true,
+  });
 
-  geminiUserscript.log('mounted hide-suggestions (no clicks)');
+  if (typeof geminiUserscript !== 'undefined' && typeof geminiUserscript?.log === 'function') {
+    geminiUserscript.log('mounted hide-suggestions (no clicks)');
+  }
 
-  return () => {
+  const cleanup = () => {
     observer.disconnect();
     if (flushTimer !== null) {
       clearTimeout(flushTimer);
@@ -114,15 +139,11 @@
     pendingRoots.clear();
     document.getElementById(STYLE_ID)?.remove();
     for (const el of document.querySelectorAll(`[${MARK_ATTR}="1"]`)) {
-      el.style.display = el.dataset.gePrevDisplay || '';
-      if ('gePrevAriaHidden' in el.dataset) {
-        el.setAttribute('aria-hidden', el.dataset.gePrevAriaHidden);
-        delete el.dataset.gePrevAriaHidden;
-      } else {
-        el.removeAttribute('aria-hidden');
-      }
-      delete el.dataset.gePrevDisplay;
-      el.removeAttribute(MARK_ATTR);
+      restoreElement(el);
     }
   };
+  if (typeof geminiUserscript !== 'undefined' && typeof geminiUserscript?.onCleanup === 'function') {
+    geminiUserscript.onCleanup(cleanup);
+  }
+  return cleanup;
 })();

@@ -76,7 +76,6 @@ def build_connector(dest, test=False):
         CGO_ENABLED='0',
         GOFLAGS='-mod=mod',
     )
-    env.setdefault('GOPROXY', 'off')
     parent = ROOT / '.tmp' / 'windows'
     parent.mkdir(parents=True, exist_ok=True)
     local_go = _local_go_minor(env)

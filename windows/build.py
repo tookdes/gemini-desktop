@@ -145,24 +145,40 @@ def prepare(teamfood_build=False):
         teamfood() if teamfood_build else google()
     if not (OUT / 'Gemini Enhanced.exe').exists():
         electron()
-    if APP.exists():
-        shutil.rmtree(APP)
-    shutil.copytree(upstream / 'app', APP)
-    shutil.copyfile(upstream / 'GEMINI_BUILD_INFO.txt', OUT / 'GEMINI_BUILD_INFO.txt')
-    from connector_build import build_connector
-    build_connector(OUT / 'EnhancedTasks.exe',test=True)
-    shutil.copyfile(upstream / 'LICENSE',OUT / 'LICENSE.google')
-    package = ROOT / 'gemini-desktop-bin'
-    for name in ['LICENSE','UPSTREAM-NOTICE']:
-        shutil.copyfile(package / name, APP / name)
-    for source, dest in [('linux-userscripts.cjs','linux-userscripts.cjs'),('linux-settings-userscripts.js','settings/linux-settings-userscripts.js')]:
-        shutil.copyfile(package / source, APP / 'src' / dest)
-    shutil.copytree(ROOT / 'userscripts',APP / 'userscripts',dirs_exist_ok=True)
-    prep = WIN / ('prepare-teamfood.cjs' if teamfood_build else 'prepare.cjs')
-    subprocess.run(['node',str(prep), str(APP)],check=True)
-    for name in ('Start Gemini.cmd','Start Gemini - Proxy.cmd','README.md'):
-        shutil.copyfile(WIN / name, OUT / name)
-    shutil.copyfile(WIN / 'Safe Mode.cmd',OUT / 'Safe Mode.cmd')
+    stage_app = APP.parent / '.app-staging'
+    stage_exe = OUT / 'EnhancedTasks.exe.staging'
+    if stage_app.exists():
+        shutil.rmtree(stage_app)
+    if stage_exe.exists():
+        stage_exe.unlink()
+    try:
+        shutil.copytree(upstream / 'app', stage_app)
+        from connector_build import build_connector
+        build_connector(stage_exe, test=True)
+        package = ROOT / 'gemini-desktop-bin'
+        for name in ['LICENSE', 'UPSTREAM-NOTICE']:
+            shutil.copyfile(package / name, stage_app / name)
+        for source, dest in [('linux-userscripts.cjs', 'linux-userscripts.cjs'), ('linux-settings-userscripts.js', 'settings/linux-settings-userscripts.js')]:
+            shutil.copyfile(package / source, stage_app / 'src' / dest)
+        shutil.copytree(ROOT / 'userscripts', stage_app / 'userscripts', dirs_exist_ok=True)
+        prep = WIN / ('prepare-teamfood.cjs' if teamfood_build else 'prepare.cjs')
+        subprocess.run(['node', str(prep), str(stage_app)], check=True)
+        # Commit staged outputs only after tests and patching succeed.
+        if APP.exists():
+            shutil.rmtree(APP)
+        stage_app.rename(APP)
+        stage_exe.replace(OUT / 'EnhancedTasks.exe')
+        shutil.copyfile(upstream / 'GEMINI_BUILD_INFO.txt', OUT / 'GEMINI_BUILD_INFO.txt')
+        shutil.copyfile(upstream / 'LICENSE', OUT / 'LICENSE.google')
+        for name in ('Start Gemini.cmd', 'Start Gemini - Proxy.cmd', 'README.md'):
+            shutil.copyfile(WIN / name, OUT / name)
+        shutil.copyfile(WIN / 'Safe Mode.cmd', OUT / 'Safe Mode.cmd')
+    except Exception:
+        if stage_app.exists():
+            shutil.rmtree(stage_app, ignore_errors=True)
+        if stage_exe.exists():
+            stage_exe.unlink(missing_ok=True)
+        raise
 
 
 if __name__ == '__main__':

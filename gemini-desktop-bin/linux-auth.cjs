@@ -278,6 +278,22 @@ async function fetchWithTimeout(url, options, timeoutMs) {
   }
 }
 
+async function fetchTextWithTimeout(url, options, timeoutMs) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  timer.unref?.();
+  try {
+    const resp = await fetch(url, {
+      ...options,
+      signal: controller.signal,
+    });
+    const text = await resp.text();
+    return {resp, text};
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 function decodeJwtPayload(jwt) {
   if (typeof jwt !== 'string') return null;
   const parts = jwt.split('.');
@@ -764,7 +780,7 @@ function refreshAccessTokenInternal(reason, {silentInit = false} = {}) {
         client_secret: clientSecret,
         refresh_token: refreshToken,
       });
-      const resp = await fetchWithTimeout(
+      const {resp, text} = await fetchTextWithTimeout(
         OAUTH_TOKEN_ENDPOINT,
         {
           method: 'POST',
@@ -773,7 +789,6 @@ function refreshAccessTokenInternal(reason, {silentInit = false} = {}) {
         },
         TOKEN_FETCH_TIMEOUT_MS,
       );
-      const text = await resp.text();
       const acct = findAccount(targetAlias);
       if (!acct) return false;
 
@@ -813,7 +828,7 @@ function refreshAccessTokenInternal(reason, {silentInit = false} = {}) {
           if (tokenStillValid) {
             const hadSigninCookies = Boolean(acct.hasSigninCookies);
             const cookiesValid = hadSigninCookies && Number(acct.signinCookiesExpirationTimeMs) > Date.now() + TOKEN_VALID_MARGIN_MS;
-            setProactiveCookieRefresh(hadSigninCookies && !cookiesValid);
+            setProactiveCookieRefresh((hadSigninCookies || proactiveCookieRefreshActive) && !cookiesValid);
             signinStatus = cookiesValid
               ? SigninStatus.SIGNIN_STATUS_SIGNED_IN
               : SigninStatus.SIGNIN_STATUS_NEEDS_COOKIE_EXCHANGE;
@@ -886,7 +901,7 @@ function refreshAccessTokenInternal(reason, {silentInit = false} = {}) {
           acct.hasSigninCookies = false;
           acct.signinCookiesExpirationTimeMs = 0;
         }
-        setProactiveCookieRefresh(hadSigninCookies && !cookiesValid);
+        setProactiveCookieRefresh((hadSigninCookies || proactiveCookieRefreshActive) && !cookiesValid);
         signinStatus = cookiesValid
           ? SigninStatus.SIGNIN_STATUS_SIGNED_IN
           : SigninStatus.SIGNIN_STATUS_NEEDS_COOKIE_EXCHANGE;
