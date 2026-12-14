@@ -3,7 +3,9 @@ package ipc
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log"
 	"strings"
@@ -39,7 +41,7 @@ func TestDeviceListDoesNotBlockSubsequentTokenIPC(t *testing.T) {
 	tokenDone := make(chan struct{})
 
 	srv, err := Listen("stdio", Hooks{
-		OnListDevices: func() ([]DeviceEntry, string, []string, error) {
+		OnListDevices: func(context.Context) ([]DeviceEntry, string, []string, error) {
 			close(listStarted)
 			<-releaseList
 			return []DeviceEntry{{DeviceID: "DEV-1", DeviceName: "PC-1"}}, "DEV-1", nil, nil
@@ -92,4 +94,44 @@ func TestDeviceListDoesNotBlockSubsequentTokenIPC(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatalf("timed out waiting for both replies; output=%q", out.String())
+}
+
+func TestDeviceCommandsRejectMismatchedAccountBeforeDispatch(t *testing.T) {
+	out := &syncBuffer{}
+	SetDefaultOutput(out)
+	defer SetDefaultOutput(nil)
+	unexpected := func() error {
+		t.Error("unexpected device RPC")
+		return errors.New("unexpected device RPC")
+	}
+	srv, err := Listen("stdio", Hooks{
+		DeviceContext: func(accountKey string) (context.Context, error) {
+			if accountKey != "previous" {
+				t.Fatalf("wrong account: %q", accountKey)
+			}
+			return nil, errors.New("account-changed")
+		},
+		OnListDevices: func(context.Context) ([]DeviceEntry, string, []string, error) {
+			return nil, "", nil, unexpected()
+		},
+		OnUnregisterDevice: func(context.Context, string, int32) error { return unexpected() },
+		OnReregisterDevice: func(context.Context) error { return unexpected() },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	for _, cmd := range []string{"LIST_DEVICES", "UNREGISTER_DEVICE", "REREGISTER_DEVICE"} {
+		srv.handleMessage(&Message{ID: cmd, Cmd: cmd, DeviceID: "old", AccountKey: "previous"})
+	}
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	if len(lines) != 3 {
+		t.Fatalf("expected immediate errors: %s", out.String())
+	}
+	for _, line := range lines {
+		var r Reply
+		if err := json.Unmarshal([]byte(line), &r); err != nil || r.OK || r.Error != "account-changed" {
+			t.Fatalf("unexpected reply: %s", line)
+		}
+	}
 }

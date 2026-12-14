@@ -52,13 +52,23 @@ async function verifyHashAsync(file, expectedSha){
   hashCache.set(file,{size:st.size,mtimeMs:st.mtimeMs,hash});
   return hash===expectedSha;
 }
-function consented(key,present){
-  if(!present || !key){activity.clear();granted='';registration='waiting';return false;}
-  if(userDisconnected.has(key)){activity.clear();granted='';registration='waiting';return false;}
-  if(granted===key || consentSet.has(key)){granted=key;return true;}
-  activity.clear();granted='';registration='waiting';return false;
+// Grant changes invalidate pending device responses, including A -> B -> A.
+let grantRevision=0;
+function setGranted(key){
+  if(key!==granted){
+    grantRevision++;
+    granted=key;
+    activity.clear();
+    registration='waiting';
+  }
 }
-function notify(status){
+function consented(key,present){
+  const allowed=!!(present && key && !userDisconnected.has(key) && (granted===key || consentSet.has(key)));
+  setGranted(allowed?key:'');
+  return allowed;
+}
+function notify(status,accountKey){
+  if(accountKey && (accountKey!==granted || (host && accountKey!==host.account())))return;
   if(['registered','registration-failed','waiting'].includes(status)) registration=status;
 }
 function spawn(file,sha){
@@ -179,7 +189,8 @@ function register(ipc, authorized) {
     if(!guard(ev)||!host) return null;
     const tab=pendingTab; pendingTab=undefined;
     const accountKey=host.account()||'';
-    return {...host.status(),accountKey,tab,registration,consent:!!granted&&granted===accountKey,...activity.state()};
+    const consent=!!granted&&granted===accountKey;
+    return {...host.status(),accountKey,grantRevision,tab,registration:consent?registration:'waiting',consent,...(consent?activity.state():{})};
   });
   ipc.handleIpc('settings:enhanced-policy',async ev=>{
     if(!guard(ev)||!host||typeof host.policy!=='function') return null;
@@ -260,57 +271,38 @@ function register(ipc, authorized) {
       try{await sess.closeAllConnections?.();}catch{}
     }
   });
-  ipc.handleIpc('settings:enhanced-devices',async ev=>{
-    if(!guard(ev)||!host||typeof host.listDevices!=='function') return {ok:false,error:'connector-unavailable'};
-    const accountKey=host.account()||'';
-    if(!accountKey || !granted || granted!==accountKey) return {ok:false,error:'not-authorized',accountKey};
-    try{
-      const r=await host.listDevices();
-      if(!r) return {ok:false,error:'timeout-or-disconnected',accountKey};
-      if(r.ok!==true) return {ok:false,error:r.error||'failed',partialErrors:Array.isArray(r.partial_errors)?r.partial_errors:[],accountKey};
-      if((host.account()||'')!==accountKey) return {ok:false,error:'account-changed',accountKey:host.account()||''};
-      return {
-        ok:true,
-        accountKey,
-        currentDeviceId: typeof r.current_device_id==='string'?r.current_device_id:'',
-        devices: Array.isArray(r.devices)?r.devices:[],
-        partialErrors: Array.isArray(r.partial_errors)?r.partial_errors:[],
-      };
-    }catch(err){
-      return {ok:false,error:err?.message||String(err),accountKey};
-    }
+  function deviceCommand(channel,method,params=()=>[]){
+    ipc.handleIpc('settings:'+channel,async(ev,arg)=>{
+      if(!guard(ev)||typeof host?.[method]!=='function')return {ok:false,error:'connector-unavailable'};
+      const accountKey=host.account()||'';
+      if(!accountKey || granted!==accountKey)return {ok:false,error:'not-authorized'};
+      const revision=grantRevision;
+      if(arg?.accountKey!==accountKey || arg.grantRevision!==revision)return {ok:false,error:'account-changed'};
+      const stale=()=>revision!==grantRevision || host.account()!==accountKey;
+      try{
+        const r=await host[method](...params(arg),accountKey);
+        if(stale())return {ok:false,error:'account-changed'};
+        if(!r)return {ok:false,error:'timeout-or-disconnected'};
+        const partialErrors=Array.isArray(r.partial_errors)?r.partial_errors:[];
+        if(r.ok!==true)return {ok:false,error:r.error||'failed',partialErrors};
+        if(method!=='listDevices')return {ok:true};
+        return {
+          ok:true,accountKey,partialErrors,
+          currentDeviceId:typeof r.current_device_id==='string'?r.current_device_id:'',
+          devices:Array.isArray(r.devices)?r.devices:[],
+        };
+      }catch(err){
+        return {ok:false,error:stale()?'account-changed':err?.message||String(err)};
+      }
+    });
+  }
+  deviceCommand('enhanced-devices','listDevices');
+  deviceCommand('enhanced-unregister-device','unregisterDevice',arg=>{
+    const id=typeof arg.deviceId==='string'?arg.deviceId.trim():'';
+    if(!id)throw Error('device_id is required');
+    return [id,Number.isInteger(arg.targetSurface)?arg.targetSurface:0];
   });
-  ipc.handleIpc('settings:enhanced-unregister-device',async(ev,arg)=>{
-    if(!guard(ev)||!host||typeof host.unregisterDevice!=='function') return {ok:false,error:'connector-unavailable'};
-    const accountKey=host.account()||'';
-    if(!accountKey || !granted || granted!==accountKey) return {ok:false,error:'not-authorized'};
-    const expectedAccount=typeof arg?.accountKey==='string'?arg.accountKey:'';
-    if(expectedAccount && expectedAccount!==accountKey) return {ok:false,error:'account-changed'};
-    const deviceId=typeof arg==='string'?arg.trim():typeof arg?.deviceId==='string'?arg.deviceId.trim():'';
-    const targetSurface=Number.isInteger(arg?.targetSurface)?arg.targetSurface:0;
-    if(!deviceId) return {ok:false,error:'device_id is required'};
-    try{
-      const r=await host.unregisterDevice(deviceId,targetSurface);
-      if(!r) return {ok:false,error:'timeout-or-disconnected'};
-      if(r.ok!==true) return {ok:false,error:r.error||'failed'};
-      return {ok:true};
-    }catch(err){
-      return {ok:false,error:err?.message||String(err)};
-    }
-  });
-  ipc.handleIpc('settings:enhanced-reregister-device',async ev=>{
-    if(!guard(ev)||!host||typeof host.reregisterDevice!=='function') return {ok:false,error:'connector-unavailable'};
-    const accountKey=host.account()||'';
-    if(!accountKey || !granted || granted!==accountKey) return {ok:false,error:'not-authorized'};
-    try{
-      const r=await host.reregisterDevice();
-      if(!r) return {ok:false,error:'timeout-or-disconnected'};
-      if(r.ok!==true) return {ok:false,error:r.error||'failed'};
-      return {ok:true};
-    }catch(err){
-      return {ok:false,error:err?.message||String(err)};
-    }
-  });
+  deviceCommand('enhanced-reregister-device','reregisterDevice');
   ipc.handleIpc('settings:enhanced-attach',async(ev,folder)=>{
     if(!guard(ev)||!host)return null;
     return bridge.attach(host,()=>granted,folder);
@@ -367,7 +359,7 @@ function register(ipc, authorized) {
     if(!guard(ev)||!host || typeof enabled!=='boolean')return false;
     const key=host.account();
     if(!enabled){
-      granted='';
+      setGranted('');
       if(key){
         userDisconnected.add(key);
         consentSet.delete(key);
@@ -378,7 +370,7 @@ function register(ipc, authorized) {
     }
     if(!key || host.status().mode!==9)return false;
     userDisconnected.delete(key);
-    granted=key;consentSet.add(key);saveConsent();host.authorize();return true;
+    setGranted(key);consentSet.add(key);saveConsent();host.authorize();return true;
   });
 }
 function open(tab) {
@@ -471,7 +463,7 @@ function ready(api) {
     const s = host.status();
     if (s.native && s.mode === 9 && key) {
       if (granted !== key && !userDisconnected.has(key)) {
-        granted = key;
+        setGranted(key);
         consentSet.add(key);
         saveConsent();
         host.authorize();

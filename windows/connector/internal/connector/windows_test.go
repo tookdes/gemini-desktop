@@ -298,8 +298,12 @@ func TestWindowsDeviceManagementPartialErrorsAndSelfGuard(t *testing.T) {
 		rpcClient: client,
 	}
 
+	ctx, err := wc.deviceContext("acct-1")
+	if err != nil {
+		t.Fatal(err)
+	}
 	// Case 1: One surface fails and other surfaces return 0 devices -> MUST return an error, not an empty list.
-	if _, _, partial, err := wc.listRegisteredDevices(); err == nil || len(partial) == 0 {
+	if _, _, partial, err := wc.listRegisteredDevices(ctx); err == nil || len(partial) == 0 {
 		t.Fatalf("expected error + partialErrors when a surface fails and 0 devices found, got err=%v partial=%v", err, partial)
 	}
 
@@ -313,7 +317,7 @@ func TestWindowsDeviceManagementPartialErrorsAndSelfGuard(t *testing.T) {
 			},
 		},
 	}
-	devs, curID, partial, err := wc.listRegisteredDevices()
+	devs, curID, partial, err := wc.listRegisteredDevices(ctx)
 	if err != nil {
 		t.Fatalf("unexpected error when partial devices available: %v", err)
 	}
@@ -322,7 +326,99 @@ func TestWindowsDeviceManagementPartialErrorsAndSelfGuard(t *testing.T) {
 	}
 
 	// Case 3: Unregistering the current active device must be rejected.
-	if err := wc.unregisterRegisteredDevice("dev-self", int32(proto.TargetSurfaceWindows)); err == nil {
+	if err := wc.unregisterRegisteredDevice(ctx, "dev-self", int32(proto.TargetSurfaceWindows)); err == nil {
 		t.Fatal("expected error when unregistering current active device")
+	}
+}
+
+func TestDeviceRPCPinsAccountAtDispatch(t *testing.T) {
+	tokens := NewTokenSink(log.New(io.Discard, "", 0))
+	wc := &windowsConnector{tokens: tokens}
+	if _, err := wc.deviceContext(""); !errors.Is(err, errDeviceNotAuthorized) {
+		t.Fatalf("signed out: %v", err)
+	}
+	tokens.Set("initial", 0, "acct-1")
+	if _, err := wc.deviceContext("acct-2"); !errors.Is(err, errDeviceAccountChanged) {
+		t.Fatalf("stale account: %v", err)
+	}
+	// The legacy call without account_key is still pinned before the worker starts.
+	ctx, err := wc.deviceContext("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tokens.Set("refreshed", 0, "acct-1")
+	if token, err := tokens.AccessToken(ctx); err != nil || token != "refreshed" {
+		t.Fatalf("same-account refresh: %v", err)
+	}
+	tokens.Set("other", 0, "acct-2")
+	tokens.Set("new", 0, "acct-1")
+	if _, err := tokens.AccessToken(ctx); !errors.Is(err, errDeviceAccountChanged) {
+		t.Fatalf("previous account session was reused: %v", err)
+	}
+}
+
+func TestDeviceListLateAuthFailure(t *testing.T) {
+	for _, next := range []string{"acct-1", "acct-2"} {
+		t.Run(next, func(t *testing.T) {
+			started := make(chan struct{}, 3)
+			release := make(chan struct{})
+			srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = rpc.ReadFrame(r.Body)
+				started <- struct{}{}
+				select {
+				case <-release:
+				case <-r.Context().Done():
+					return
+				}
+				w.Header().Set("Content-Type", "application/grpc")
+				w.Header().Set("Grpc-Status", "16")
+				w.WriteHeader(http.StatusOK)
+			}))
+			srv.EnableHTTP2 = true
+			srv.StartTLS()
+			defer srv.Close()
+
+			tokens := NewTokenSink(log.New(io.Discard, "", 0))
+			tokens.Set("initial", 0, "acct-1")
+			client, err := rpc.NewClient(rpc.ClientConfig{
+				Endpoint: srv.URL, TokenProvider: tokens,
+				TLSConfig: srv.Client().Transport.(*http.Transport).TLSClientConfig,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer client.Close()
+			wc := &windowsConnector{rpcClient: client, tokens: tokens}
+			ctx, err := wc.deviceContext("acct-1")
+			if err != nil {
+				t.Fatal(err)
+			}
+			result := make(chan error, 1)
+			go func() {
+				_, _, _, err := wc.listRegisteredDevices(ctx)
+				result <- err
+			}()
+			for range 3 {
+				select {
+				case <-started:
+				case err := <-result:
+					t.Fatalf("list finished early: %v", err)
+				case <-time.After(windowsDeviceRPCTimeout):
+					t.Fatal("list did not send all three requests")
+				}
+			}
+			tokens.Set("fresh", 0, next)
+			close(release)
+			err = <-result
+			if next == "acct-2" && !errors.Is(err, errDeviceAccountChanged) {
+				t.Fatalf("account switch returned %v", err)
+			}
+			if next == "acct-1" && !rpc.IsAuthError(err) {
+				t.Fatalf("expected initial request's auth error, got %v", err)
+			}
+			if !tokens.HasValidToken() || tokens.AccountKey() != next {
+				t.Fatal("late response invalidated the fresh token")
+			}
+		})
 	}
 }

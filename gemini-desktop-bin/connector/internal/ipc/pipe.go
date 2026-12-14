@@ -144,9 +144,10 @@ type Hooks struct {
 	BackupPolicy       func() bool
 	OnSetBackupPolicy  func(fileBackups *bool) (fileBackupsOn bool, err error)
 	OnSetProxy         func(mode, rawURL, bypass string) error
-	OnListDevices      func() (devices []DeviceEntry, currentDeviceID string, partialErrors []string, err error)
-	OnUnregisterDevice func(deviceID string, targetSurface int32) error
-	OnReregisterDevice func() error
+	DeviceContext      func(accountKey string) (context.Context, error)
+	OnListDevices      func(context.Context) (devices []DeviceEntry, currentDeviceID string, partialErrors []string, err error)
+	OnUnregisterDevice func(ctx context.Context, deviceID string, targetSurface int32) error
+	OnReregisterDevice func(context.Context) error
 	Logger             *log.Logger
 }
 
@@ -446,6 +447,25 @@ func (s *Server) sendReply(rep Reply) {
 	}
 }
 
+// Pin the calling account before the reader can consume the next TOKEN.
+// Only the slow network part runs asynchronously.
+func (s *Server) runDeviceRPC(msg *Message, run func(context.Context) Reply) {
+	ctx := context.Background()
+	if s.hooks.DeviceContext != nil {
+		var err error
+		ctx, err = s.hooks.DeviceContext(msg.AccountKey)
+		if err != nil {
+			s.sendReply(Reply{ID: msg.ID, Error: err.Error()})
+			return
+		}
+	}
+	go func(id string) {
+		reply := run(ctx)
+		reply.ID = id
+		s.sendReply(reply)
+	}(msg.ID)
+}
+
 // handleMessage returns true if BYE was received and the server should shut down.
 func (s *Server) handleMessage(msg *Message) bool {
 	cmd := strings.ToUpper(strings.TrimSpace(msg.Cmd))
@@ -568,14 +588,13 @@ func (s *Server) handleMessage(msg *Message) bool {
 			s.sendReply(Reply{ID: msg.ID, OK: false, Error: "device listing is not available"})
 			return false
 		}
-		go func(id string, fn func() ([]DeviceEntry, string, []string, error)) {
-			devices, currentID, partialErrors, err := fn()
+		s.runDeviceRPC(msg, func(ctx context.Context) Reply {
+			devices, currentID, partialErrors, err := s.hooks.OnListDevices(ctx)
 			if err != nil {
-				s.sendReply(Reply{ID: id, OK: false, Error: err.Error(), PartialErrors: partialErrors})
-				return
+				return Reply{Error: err.Error(), PartialErrors: partialErrors}
 			}
-			s.sendReply(Reply{ID: id, OK: true, Devices: devices, CurrentDeviceID: currentID, PartialErrors: partialErrors})
-		}(msg.ID, s.hooks.OnListDevices)
+			return Reply{OK: true, Devices: devices, CurrentDeviceID: currentID, PartialErrors: partialErrors}
+		})
 	case "UNREGISTER_DEVICE":
 		if s.hooks.OnUnregisterDevice == nil {
 			s.sendReply(Reply{ID: msg.ID, OK: false, Error: "device unregistration is not available"})
@@ -586,25 +605,24 @@ func (s *Server) handleMessage(msg *Message) bool {
 			s.sendReply(Reply{ID: msg.ID, OK: false, Error: "device_id is required"})
 			return false
 		}
-		go func(id, dev string, surface int32, fn func(string, int32) error) {
-			if err := fn(dev, surface); err != nil {
-				s.sendReply(Reply{ID: id, OK: false, Error: err.Error()})
-				return
+		surface := msg.TargetSurface
+		s.runDeviceRPC(msg, func(ctx context.Context) Reply {
+			if err := s.hooks.OnUnregisterDevice(ctx, devID, surface); err != nil {
+				return Reply{Error: err.Error()}
 			}
-			s.sendReply(Reply{ID: id, OK: true})
-		}(msg.ID, devID, msg.TargetSurface, s.hooks.OnUnregisterDevice)
+			return Reply{OK: true}
+		})
 	case "REREGISTER_DEVICE":
 		if s.hooks.OnReregisterDevice == nil {
 			s.sendReply(Reply{ID: msg.ID, OK: false, Error: "device registration is not available"})
 			return false
 		}
-		go func(id string, fn func() error) {
-			if err := fn(); err != nil {
-				s.sendReply(Reply{ID: id, OK: false, Error: err.Error()})
-				return
+		s.runDeviceRPC(msg, func(ctx context.Context) Reply {
+			if err := s.hooks.OnReregisterDevice(ctx); err != nil {
+				return Reply{Error: err.Error()}
 			}
-			s.sendReply(Reply{ID: id, OK: true})
-		}(msg.ID, s.hooks.OnReregisterDevice)
+			return Reply{OK: true}
+		})
 	default:
 		s.log.Printf("[connector] Session pipe: ignoring unknown cmd %q.", msg.Cmd)
 		if msg.ID != "" {

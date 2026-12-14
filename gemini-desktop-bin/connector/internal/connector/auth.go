@@ -317,8 +317,48 @@ func (ts *TokenSink) isValidLocked(now time.Time) bool {
 	return true
 }
 
+// A device operation may outlive the shell TOKEN that initiated it. Record
+// identity, not the bearer, on dispatch and recheck it when signing the RPC.
+type deviceAuth struct {
+	accountKey      string
+	acctSeq, setSeq uint64
+}
+type deviceAuthKey struct{}
+
+var (
+	errDeviceAccountChanged = errors.New("account-changed")
+	errDeviceNotAuthorized  = errors.New("not-authorized")
+)
+
+func (ts *TokenSink) bindDeviceAuth(ctx context.Context, expected string) (context.Context, error) {
+	ts.mu.Lock()
+	owner := deviceAuth{ts.accountKey, ts.acctSeq, ts.setSeq}
+	valid := ts.isValidLocked(ts.now())
+	ts.mu.Unlock()
+	if !valid {
+		ts.RequestRefreshIfExpired()
+		return nil, errDeviceNotAuthorized
+	}
+	// Older shells omit account_key. They still bind to the account at dispatch.
+	if expected != "" && expected != owner.accountKey {
+		return nil, errDeviceAccountChanged
+	}
+	return context.WithValue(ctx, deviceAuthKey{}, owner), nil
+}
+
 // AccessToken implements rpc.TokenProvider, waiting until a valid token arrives or ctx ends.
 func (ts *TokenSink) AccessToken(ctx context.Context) (string, error) {
+	if owner, bound := ctx.Value(deviceAuthKey{}).(deviceAuth); bound {
+		ts.mu.Lock()
+		defer ts.mu.Unlock()
+		if ts.acctSeq != owner.acctSeq {
+			return "", errDeviceAccountChanged
+		}
+		if !ts.isValidLocked(ts.now()) {
+			return "", errDeviceNotAuthorized
+		}
+		return ts.token, nil
+	}
 	for {
 		ts.mu.Lock()
 		now := ts.now()

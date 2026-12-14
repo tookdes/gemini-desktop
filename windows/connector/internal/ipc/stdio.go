@@ -83,9 +83,9 @@ func (s *Server) NotifyToolDetail(name string, ok bool, status string, exitCode 
 	s.enqueueEvent(evt)
 }
 
-func (s *Server) NotifyStatus(status string) {
+func (s *Server) NotifyStatus(status, accountKey string) {
 	if status == "registered" || status == "registration-failed" {
-		s.enqueueEvent(map[string]string{"cmd": "TASK_STATE", "status": status})
+		s.enqueueEvent(map[string]string{"cmd": "TASK_STATE", "status": status, "account_key": accountKey})
 	}
 }
 

@@ -212,45 +212,42 @@
     card.append(header,statusEl,listEl);
     if(anchorEl)anchorEl.after(card);
 
+    // A new session invalidates pending actions; within a session the newest
+    // list wins even when an automatic read finishes after a manual refresh.
+    let session=null;
+    let listSequence=0;
+    let wasRegistered=false;
     let busy=false;
-    let autoLoaded=false;
-    let confirmId='';
+    let confirmButton=null;
     let confirmTimer=null;
-    let loadedAccountKey='';
-    let activeAccountKey='';
-    let listGeneration=0;
-    let currentDevices=[];
-    let lastCurrentId='';
-
     function setStatus(text,kind){
       statusEl.textContent=text||'';
       statusEl.dataset.state=kind||'';
     }
     function setBusy(next){
       busy=next;
-      btnRefresh.disabled=next;
-      btnRereg.disabled=next;
-      for(const b of listEl.querySelectorAll('button.ge-dev-unreg'))b.disabled=next;
+      btnRefresh.disabled=btnRereg.disabled=next || !session;
+      for(const b of listEl.querySelectorAll('button.ge-dev-unreg'))b.disabled=next || !session;
     }
     function clearConfirm(){
-      confirmId='';
       if(confirmTimer){clearTimeout(confirmTimer);confirmTimer=null;}
+      if(confirmButton){
+        confirmButton.textContent='注销设备';
+        delete confirmButton.dataset.confirm;
+        confirmButton=null;
+      }
     }
-    function clearList(statusText,statusKind){
+    function clearList(text,kind){
       clearConfirm();
-      listGeneration++;
-      currentDevices=[];
-      lastCurrentId='';
-      loadedAccountKey='';
       listEl.textContent='';
-      if(statusText!==undefined)setStatus(statusText,statusKind||'');
+      setStatus(text,kind);
     }
-    function formatError(code,fallback){
+    function formatError(code){
       if(code==='connector-unavailable')return '本地任务连接器未就绪，请先启用文件任务。';
       if(code==='not-authorized')return '当前未授权或已断开任务连接，请先启用文件任务。';
       if(code==='account-changed')return '检测到账号已切换，已取消旧列表操作，请刷新列表。';
       if(code==='timeout-or-disconnected')return '请求超时或连接器已断开（操作可能已在服务端生效，请刷新列表确认）。';
-      return fallback||code||'未知错误';
+      return code||'未知错误';
     }
     function surfaceLabel(dev){
       if(dev.target_surface===11 || dev.os_type===2)return 'Windows';
@@ -263,17 +260,17 @@
       try{return new Date(ms).toLocaleString('zh-CN',{hour12:false});}catch{return '';}
     }
     function renderList(devices,currentId){
-      currentDevices=Array.isArray(devices)?devices.slice():[];
-      lastCurrentId=currentId||'';
+      clearConfirm();
       listEl.textContent='';
-      if(!currentDevices.length){
+      if(!devices.length){
         const empty=document.createElement('div');
         empty.className='ge-devices-empty';
-        empty.textContent=lastCurrentId?`暂无已注册设备（本机 ID：${lastCurrentId}）`:'当前账号下暂无已注册桌面设备。';
+        empty.textContent=currentId?`暂无已注册设备（本机 ID：${currentId}）`:'当前账号下暂无已注册桌面设备。';
         listEl.append(empty);
         return;
       }
-      for(const dev of currentDevices){
+      const rowSession=session;
+      for(const dev of devices){
         const row=document.createElement('div');
         row.className='ge-dev-row';
         if(dev.is_current)row.dataset.current='true';
@@ -314,154 +311,118 @@
           btnUnreg.type='button';
           btnUnreg.className='btn-action ge-dev-unreg';
           btnUnreg.disabled=busy;
-          const key=`${dev.target_surface||0}:${fullId}`;
-          const rowAccountKey=loadedAccountKey;
-          const rowGen=listGeneration;
-          btnUnreg.textContent=confirmId===key?'确认注销？':'注销设备';
-          if(confirmId===key)btnUnreg.dataset.confirm='true';
-          btnUnreg.addEventListener('click',async event=>{
-            if(!event.isTrusted || busy || !fullId)return;
-            if(rowGen!==listGeneration || (rowAccountKey && activeAccountKey && rowAccountKey!==activeAccountKey)){
-              clearList('账号或连接状态已变化，已取消旧列表操作。','warn');
-              return;
-            }
-            if(confirmId!==key){
+          btnUnreg.textContent='注销设备';
+          btnUnreg.addEventListener('click',event=>{
+            if(!event.isTrusted || busy || !fullId || !session || rowSession!==session || !listEl.contains(btnUnreg))return;
+            if(confirmButton!==btnUnreg){
               clearConfirm();
-              confirmId=key;
+              confirmButton=btnUnreg;
               btnUnreg.textContent='确认注销？';
               btnUnreg.dataset.confirm='true';
-              confirmTimer=setTimeout(()=>{
-                if(confirmId===key){
-                  clearConfirm();
-                  btnUnreg.textContent='注销设备';
-                  delete btnUnreg.dataset.confirm;
-                }
-              },4000);
+              confirmTimer=setTimeout(clearConfirm,4000);
               return;
             }
-            clearConfirm();
-            setBusy(true);
-            setStatus(`正在注销 ${dev.device_name||fullId}…`,'');
-            try{
-              const res=await api.unregisterDevice({deviceId:fullId,targetSurface:dev.target_surface||0,accountKey:rowAccountKey});
-              if(rowGen!==listGeneration)return;
-              if(res && res.ok){
-                currentDevices=currentDevices.filter(d=>!((d.device_id||'')===fullId && (d.target_surface||0)===(dev.target_surface||0)));
-                renderList(currentDevices,lastCurrentId);
-                setStatus(`已注销设备：${dev.device_name||fullId}，正在刷新列表…`,'ok');
-                const reloadOk=await loadDevices(true,{clearOnError:true,keepOkStatus:`已注销设备：${dev.device_name||fullId}`});
-                if(!reloadOk){
-                  setStatus(`已注销设备：${dev.device_name||fullId}，但刷新列表失败，请稍后手动刷新。`,'warn');
-                }
-                void refresh();
-              }else{
-                if(res?.error==='account-changed' || res?.error==='not-authorized'){
-                  clearList(formatError(res.error),'warn');
-                }else{
-                  setStatus(`注销失败：${formatError(res?.error)}`,'err');
-                }
-              }
-            }catch(err){
-              setStatus(`注销失败：${err?.message||String(err)}`,'err');
-            }finally{
-              setBusy(false);
-            }
+            void updateRegistration(dev);
           });
           row.append(info,btnUnreg);
         }
         listEl.append(row);
       }
     }
-    async function loadDevices(silent,opts){
-      if(busy && !silent)return false;
-      const reqGen=listGeneration;
-      if(!silent){setBusy(true);setStatus('正在查询已注册设备…','');}
+    async function loadDevices(manual=false,successText=''){
+      if(!session || (busy && !successText))return;
+      const request=++listSequence;
+      const owner=session;
+      if(manual)setBusy(true);
+      clearConfirm();
+      setStatus(successText?successText+'，正在刷新列表…':'正在查询已注册设备…','');
       try{
-        const res=await api.getDevices();
-        if(reqGen!==listGeneration)return false;
-        if(res && res.ok){
-          autoLoaded=true;
-          loadedAccountKey=res.accountKey||activeAccountKey||'';
-          renderList(res.devices,res.currentDeviceId);
-          const partial=Array.isArray(res.partialErrors)?res.partialErrors:[];
-          if(partial.length){
-            setStatus(`已显示 ${res.devices.length} 台设备，但部分平台查询失败（列表可能不完整）：${partial.join('；')}`,'warn');
-          }else if(opts?.keepOkStatus){
-            setStatus(opts.keepOkStatus,'ok');
-          }else if(!silent){
-            setStatus(`共找到 ${res.devices.length} 台已注册设备`,'ok');
-          }
-          return true;
+        const res=await api.getDevices(owner);
+        if(owner!==session || request!==listSequence)return;
+        if(res?.error==='account-changed' || res?.error==='not-authorized' || (res?.ok && res.accountKey!==owner.accountKey)){
+          clearList(formatError(res?.error||'account-changed'),'warn');
+          return;
+        }
+        if(!res?.ok){
+          const msg=res?.error==='timeout-or-disconnected'?'查询超时或连接器已断开。':formatError(res?.error);
+          clearList(successText?`${successText}，但刷新列表失败：${msg}`:`查询失败：${msg}`,'warn');
+          return;
+        }
+        renderList(res.devices,res.currentDeviceId);
+        const partial=Array.isArray(res.partialErrors)?res.partialErrors:[];
+        if(partial.length){
+          const prefix=successText?successText+'。':'';
+          setStatus(`${prefix}已显示 ${res.devices.length} 台设备，但部分平台查询失败（列表可能不完整）：${partial.join('；')}`,'warn');
         }else{
-          const msg=formatError(res?.error,`查询失败：${res?.error||'未知错误'}`);
-          if(opts?.clearOnError || res?.error==='not-authorized' || res?.error==='account-changed'){
-            clearList(msg,'warn');
-          }else if(!silent){
-            clearList(msg,'warn');
-          }else if(!listEl.children.length){
-            setStatus(msg,'warn');
-          }
-          return false;
+          setStatus(successText||`共找到 ${res.devices.length} 台已注册设备`,'ok');
         }
       }catch(err){
-        if(reqGen!==listGeneration)return false;
-        const msg=`查询失败：${err?.message||String(err)}`;
-        if(opts?.clearOnError || !silent)clearList(msg,'err');
-        return false;
+        if(owner!==session || request!==listSequence)return;
+        const msg=err?.message||String(err);
+        clearList(successText?`${successText}，但刷新列表失败：${msg}`:`查询失败：${msg}`,'warn');
       }finally{
-        if(!silent)setBusy(false);
+        if(manual && owner===session)setBusy(false);
+      }
+    }
+    async function updateRegistration(dev){
+      const owner=session;
+      ++listSequence; // An outstanding read predates this mutation.
+      clearConfirm();
+      setBusy(true);
+      const name=dev && (dev.device_name||dev.device_id);
+      const operation=dev?'注销':'重新注册';
+      setStatus(dev?`正在注销 ${name}…`:'正在重新注册本机…','');
+      try{
+        const res=dev
+          ? await api.unregisterDevice({...owner,deviceId:dev.device_id,targetSurface:dev.target_surface||0})
+          : await api.reregisterDevice(owner);
+        if(owner!==session)return;
+        if(!res?.ok){
+          if(['account-changed','not-authorized','timeout-or-disconnected'].includes(res?.error)){
+            clearList(formatError(res.error),'warn');
+          }else{
+            setStatus(`${operation}失败：${formatError(res?.error)}`,'err');
+          }
+          return;
+        }
+        if(!dev)wasRegistered=true;
+        await loadDevices(false,dev?`已注销设备：${name}`:'本机重新注册成功');
+        if(owner===session)void refresh();
+      }catch(err){
+        if(owner===session)setStatus(`${operation}失败：${err?.message||String(err)}`,'err');
+      }finally{
+        if(owner===session)setBusy(false);
       }
     }
     btnRefresh.addEventListener('click',event=>{
-      if(!event.isTrusted || busy)return;
-      clearConfirm();
-      void loadDevices(false);
+      if(event.isTrusted && !busy && session)void loadDevices(true);
     });
-    btnRereg.addEventListener('click',async event=>{
-      if(!event.isTrusted || busy || typeof api.reregisterDevice!=='function')return;
-      clearConfirm();
-      setBusy(true);
-      setStatus('正在重新注册本机…','');
-      try{
-        const res=await api.reregisterDevice();
-        if(res && res.ok){
-          setStatus('本机重新注册成功','ok');
-          await loadDevices(true,{keepOkStatus:'本机重新注册成功'});
-          void refresh();
-        }else{
-          setStatus(`重新注册失败：${formatError(res?.error)}`,'err');
-        }
-      }catch(err){
-        setStatus(`重新注册失败：${err?.message||String(err)}`,'err');
-      }finally{
-        setBusy(false);
-      }
+    btnRereg.addEventListener('click',event=>{
+      if(event.isTrusted && !busy && session && typeof api.reregisterDevice==='function')void updateRegistration();
     });
     card._onStatus=s=>{
-      const nextAcct=s?.accountKey||'';
-      const isLive=Boolean(s && s.connected && s.authorized && s.consent && nextAcct);
-      const acctChanged=Boolean(activeAccountKey && nextAcct && activeAccountKey!==nextAcct) || Boolean(loadedAccountKey && nextAcct!==loadedAccountKey);
-      activeAccountKey=nextAcct;
-      if(!isLive){
-        if(currentDevices.length || autoLoaded || loadedAccountKey){
-          clearList('任务连接未就绪或已断开。','');
-          autoLoaded=false;
-        }
+      const live=s?.connected && s.authorized && s.consent && s.accountKey;
+      if(!live){
+        if(!session && btnRefresh.disabled)return;
+        session=null;
+        wasRegistered=false;
+        clearList('任务连接未就绪或已断开。','');
+        setBusy(false);
         return;
       }
-      if(acctChanged){
-        clearList('检测到账号切换，正在刷新设备列表…','');
-        autoLoaded=true;
-        void loadDevices(true);
-        return;
+      const changed=session?.accountKey!==s.accountKey || session?.grantRevision!==s.grantRevision;
+      if(changed){
+        session={accountKey:s.accountKey,grantRevision:s.grantRevision};
+        clearList('','');
+        setBusy(false);
       }
-      if(!autoLoaded){
-        autoLoaded=true;
-        void loadDevices(true);
-      }
+      if(busy)return;
+      const registered=s.registration==='registered';
+      if(changed || (registered && !wasRegistered))void loadDevices();
+      wasRegistered=registered;
     };
     card._reloadDevices=()=>{
-      if(el('ge-devices-card') && !busy && activeAccountKey)void loadDevices(true);
+      if(el('ge-devices-card') && !busy && session)void loadDevices();
     };
   }
   function setupProxyCard(){

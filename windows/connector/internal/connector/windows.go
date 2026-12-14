@@ -241,10 +241,10 @@ func newWindowsConnector(stateDir string, logger *log.Logger) (*windowsConnector
 		AcctGen:       w.tokens.AcctSeq,
 		RegisterFn:    w.registerDeviceOnce,
 		OnRegisterFailed: func() {
-			w.notifyStatus("registration-failed")
+			w.notifyStatus("registration-failed", w.tokens.AccountKey())
 		},
 		OnRegistered: func(reason string) {
-			w.notifyStatus("registered")
+			w.notifyStatus("registered", w.tokens.AccountKey())
 			if sessMgr != nil {
 				if reason == "capabilities_changed" {
 					sessMgr.ReconnectAll(reason)
@@ -428,6 +428,7 @@ func newWindowsConnector(stateDir string, logger *log.Logger) (*windowsConnector
 			}
 			return nil
 		},
+		DeviceContext:      w.deviceContext,
 		OnListDevices:      w.listRegisteredDevices,
 		OnUnregisterDevice: w.unregisterRegisteredDevice,
 		OnReregisterDevice: w.reregisterCurrentDevice,
@@ -538,6 +539,16 @@ func windowsNetworkPolicy() proto.NetworkAccessPolicy {
 }
 
 func (w *windowsConnector) registerDeviceOnce(ctx context.Context) error {
+	// Manual requests are already bound on the IPC reader. Pin automatic
+	// heartbeat/retry attempts too, before probing capabilities and folders.
+	if _, bound := ctx.Value(deviceAuthKey{}).(deviceAuth); !bound {
+		var err error
+		ctx, err = w.tokens.bindDeviceAuth(ctx, "")
+		if err != nil {
+			return err
+		}
+	}
+	owner := ctx.Value(deviceAuthKey{}).(deviceAuth)
 	devID := w.getDeviceID()
 	if devID == "" {
 		return errors.New("cannot register device: device_id is empty")
@@ -548,6 +559,9 @@ func (w *windowsConnector) registerDeviceOnce(ctx context.Context) error {
 	browserTools := browserEnabled && w.browser.Available()
 	browserScripts := browserTools && w.browser.ScriptsEnabled()
 	caps := BuildCapabilities(windowsNetworkPolicy(), false, false, fullFS, pythonTool, browserTools, browserScripts)
+	if w.folders.ActiveAccountKey() != owner.accountKey {
+		return errDeviceAccountChanged
+	}
 	req := BuildRegisterDeviceRequest(
 		devID,
 		w.deviceName,
@@ -559,6 +573,9 @@ func (w *windowsConnector) registerDeviceOnce(ctx context.Context) error {
 		time.Now(),
 	)
 	_, err := w.rpcClient.RegisterDevice(ctx, req)
+	if w.tokens.AcctSeq() != owner.acctSeq {
+		return errDeviceAccountChanged
+	}
 	if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) && !rpc.IsAuthError(err) {
 		w.rpcClient.Close()
 	}
@@ -580,15 +597,23 @@ func targetSurfaceLabel(s proto.TargetSurfaceType) string {
 	}
 }
 
-func (w *windowsConnector) listRegisteredDevices() ([]ipc.DeviceEntry, string, []string, error) {
+func (w *windowsConnector) deviceContext(accountKey string) (context.Context, error) {
+	return w.tokens.bindDeviceAuth(context.Background(), accountKey)
+}
+
+func deviceRPCError(err error) error {
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return errors.New("timeout-or-disconnected")
+	}
+	return err
+}
+
+func (w *windowsConnector) listRegisteredDevices(ctx context.Context) ([]ipc.DeviceEntry, string, []string, error) {
 	if w.rpcClient == nil {
 		return nil, w.getDeviceID(), nil, errors.New("rpc client unavailable")
 	}
-	if !w.tokens.HasValidToken() {
-		w.tokens.RequestRefreshIfExpired()
-		return nil, w.getDeviceID(), nil, errors.New("not signed in or token unavailable")
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), windowsDeviceRPCTimeout)
+	owner := ctx.Value(deviceAuthKey{}).(deviceAuth)
+	ctx, cancel := context.WithTimeout(ctx, windowsDeviceRPCTimeout)
 	defer cancel()
 
 	surfaces := []proto.TargetSurfaceType{
@@ -614,6 +639,9 @@ func (w *windowsConnector) listRegisteredDevices() ([]ipc.DeviceEntry, string, [
 		}(i, s)
 	}
 	wg.Wait()
+	if w.tokens.AcctSeq() != owner.acctSeq {
+		return nil, "", nil, errDeviceAccountChanged
+	}
 
 	currentID := w.getDeviceID()
 	byKey := make(map[string]ipc.DeviceEntry)
@@ -674,14 +702,13 @@ func (w *windowsConnector) listRegisteredDevices() ([]ipc.DeviceEntry, string, [
 		}
 	}
 	if authFailed {
-		w.tokens.MarkInvalid()
-		w.tokens.RequestRefreshIfExpired()
+		w.tokens.MarkInvalidIfSeq(owner.setSeq)
 	}
 	if (succeeded == 0 || len(byKey) == 0) && firstErr != nil {
 		if !errors.Is(firstErr, context.Canceled) && !errors.Is(firstErr, context.DeadlineExceeded) && !authFailed {
 			w.rpcClient.Close()
 		}
-		return nil, currentID, partialErrors, firstErr
+		return nil, currentID, partialErrors, deviceRPCError(firstErr)
 	}
 	entries := make([]ipc.DeviceEntry, 0, len(byKey))
 	for _, e := range byKey {
@@ -705,7 +732,7 @@ func (w *windowsConnector) listRegisteredDevices() ([]ipc.DeviceEntry, string, [
 	return entries, currentID, partialErrors, nil
 }
 
-func (w *windowsConnector) unregisterRegisteredDevice(deviceID string, targetSurface int32) error {
+func (w *windowsConnector) unregisterRegisteredDevice(ctx context.Context, deviceID string, targetSurface int32) error {
 	if w.rpcClient == nil {
 		return errors.New("rpc client unavailable")
 	}
@@ -716,48 +743,47 @@ func (w *windowsConnector) unregisterRegisteredDevice(deviceID string, targetSur
 	if cur := w.getDeviceID(); cur != "" && strings.EqualFold(devID, cur) {
 		return errors.New("cannot unregister current active device; disconnect Tasks instead")
 	}
-	if !w.tokens.HasValidToken() {
-		w.tokens.RequestRefreshIfExpired()
-		return errors.New("not signed in or token unavailable")
-	}
+	owner := ctx.Value(deviceAuthKey{}).(deviceAuth)
 	surface := proto.TargetSurfaceType(targetSurface)
 	if surface == proto.TargetSurfaceUnspecified {
 		surface = proto.TargetSurfaceWindows
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), windowsDeviceRPCTimeout)
+	ctx, cancel := context.WithTimeout(ctx, windowsDeviceRPCTimeout)
 	defer cancel()
 	_, err := w.rpcClient.UnregisterDevice(ctx, &proto.UnregisterDeviceRequest{
 		TargetSurface: surface,
 		DeviceID:      devID,
 	})
+	if w.tokens.AcctSeq() != owner.acctSeq {
+		return errDeviceAccountChanged
+	}
 	if err != nil {
 		if rpc.IsAuthError(err) {
-			w.tokens.MarkInvalid()
-			w.tokens.RequestRefreshIfExpired()
+			w.tokens.MarkInvalidIfSeq(owner.setSeq)
 		} else if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
 			w.rpcClient.Close()
 		}
-		return err
 	}
-	return nil
+	return deviceRPCError(err)
 }
 
-func (w *windowsConnector) reregisterCurrentDevice() error {
-	if !w.tokens.HasValidToken() {
-		w.tokens.RequestRefreshIfExpired()
-		return errors.New("not signed in or token unavailable")
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), windowsDeviceRPCTimeout)
+func (w *windowsConnector) reregisterCurrentDevice(ctx context.Context) error {
+	owner := ctx.Value(deviceAuthKey{}).(deviceAuth)
+	ctx, cancel := context.WithTimeout(ctx, windowsDeviceRPCTimeout)
 	defer cancel()
 	if err := w.registerDeviceOnce(ctx); err != nil {
-		if rpc.IsAuthError(err) {
-			w.tokens.MarkInvalid()
-			w.tokens.RequestRefreshIfExpired()
+		if w.tokens.AcctSeq() != owner.acctSeq {
+			return errDeviceAccountChanged
 		}
-		w.notifyStatus("registration-failed")
-		return err
+		if w.tokens.SetSeq() == owner.setSeq {
+			w.notifyStatus("registration-failed", owner.accountKey)
+			if rpc.IsAuthError(err) {
+				w.tokens.MarkInvalidIfSeq(owner.setSeq)
+			}
+		}
+		return deviceRPCError(err)
 	}
-	w.notifyStatus("registered")
+	w.notifyStatus("registered", owner.accountKey)
 	if w.sessions != nil {
 		w.sessions.RetryFailed("manual_reregister")
 	}
@@ -822,9 +848,9 @@ func (o *windowsStreamOpener) Open(ctx context.Context) (*rpc.Stream[*proto.Exec
 	return stream, err
 }
 
-func (w *windowsConnector) notifyStatus(status string) {
+func (w *windowsConnector) notifyStatus(status, accountKey string) {
 	if w.ipcServer != nil {
-		w.ipcServer.NotifyStatus(status)
+		w.ipcServer.NotifyStatus(status, accountKey)
 	}
 }
 
