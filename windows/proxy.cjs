@@ -450,10 +450,48 @@ async function applySessionProxy(sess, cfg) {
   await sess.setProxy(proxyConfig);
 }
 
+const NATIVE_PREFS_REG_KEY = 'HKCU\\Software\\Google\\GeminiApp';
+
+function nativeProxyResolverFlags(cfg) {
+  const mode = String(cfg?.mode ?? 'system').trim().toLowerCase();
+  if (mode === 'direct') {
+    return {enableProxyResolver: 0, directConnection: 1};
+  }
+  return {enableProxyResolver: 1, directConnection: 0};
+}
+
+// Sync EnableProxyResolver / DirectConnection to HKCU\Software\Google\GeminiApp so
+// gemini_native.node's ArgoLib WinHTTP proxy resolver follows Windows system proxy
+// instead of blocking all proxies with CURLOPT_NOPROXY="*".
+function syncNativeProxyResolver(cfg, opts = {}) {
+  const flags = nativeProxyResolverFlags(cfg);
+  const platform = opts.platform ?? process.platform;
+  if (platform !== 'win32') {
+    return {ok: true, skipped: true, ...flags};
+  }
+  const runExec = opts.execFileSync || execFileSync;
+  try {
+    runExec(
+      'reg.exe',
+      ['add', NATIVE_PREFS_REG_KEY, '/v', 'EnableProxyResolver', '/t', 'REG_DWORD', '/d', String(flags.enableProxyResolver), '/f'],
+      {timeout: 2000, windowsHide: true, stdio: 'ignore'},
+    );
+    runExec(
+      'reg.exe',
+      ['add', NATIVE_PREFS_REG_KEY, '/v', 'DirectConnection', '/t', 'REG_DWORD', '/d', String(flags.directConnection), '/f'],
+      {timeout: 2000, windowsHide: true, stdio: 'ignore'},
+    );
+    return {ok: true, skipped: false, ...flags};
+  } catch (err) {
+    return {ok: false, skipped: false, error: err?.message || String(err), ...flags};
+  }
+}
+
 module.exports = {
   PROXY_FILE,
   PROXY_ENV_KEYS,
   DEFAULT_BYPASS,
+  NATIVE_PREFS_REG_KEY,
   defaultProxyConfig,
   normalizeProxyConfig,
   loadProxyConfig,
@@ -469,4 +507,6 @@ module.exports = {
   applyConnectorStartupEnv,
   applyChromiumSwitches,
   applySessionProxy,
+  nativeProxyResolverFlags,
+  syncNativeProxyResolver,
 };

@@ -21,6 +21,7 @@ const TEST_PROXY_URL='https://www.googleapis.com/generate_204';
 let originalProxyEnv={};
 let currentProxy=proxyMod.defaultProxyConfig();
 let bootConnectorProxy=null;
+let bootNativeProxyFlags=null;
 let tempTestProxyAuth=null;
 let manager, tray, host, pendingTab, granted='', registration='waiting';
 let activeTurns = 0, postTurnTimer = null, turnWatchdog = null, syncThrottlingState = () => {};
@@ -114,6 +115,7 @@ function boot() {
   loadConsent();
   originalProxyEnv=proxyMod.snapshotProxyEnv(process.env);
   currentProxy=proxyMod.loadProxyConfig(base);
+  bootNativeProxyFlags=proxyMod.syncNativeProxyResolver(currentProxy);
   const sysProxy=proxyMod.readWindowsSystemProxy();
   bootConnectorProxy=proxyMod.toConnectorProxyConfig(currentProxy,sysProxy);
   proxyMod.applyProxyEnv(process.env,bootConnectorProxy,originalProxyEnv);
@@ -224,6 +226,7 @@ function register(ipc, authorized) {
     const saved=proxyMod.saveProxyConfig(base,input);
     if(!saved.ok) return saved;
     currentProxy=saved.config;
+    const nativeRes=proxyMod.syncNativeProxyResolver(currentProxy);
     const sysProxy=proxyMod.readWindowsSystemProxy();
     const connCfg=proxyMod.toConnectorProxyConfig(currentProxy,sysProxy);
     proxyMod.applyProxyEnv(process.env,connCfg,originalProxyEnv);
@@ -235,9 +238,14 @@ function register(ipc, authorized) {
         connectorApplied=Boolean(r && r.ok===true);
       }catch{}
     }
+    const nativeChanged=Boolean(
+      bootNativeProxyFlags &&
+      (bootNativeProxyFlags.enableProxyResolver!==nativeRes.enableProxyResolver || bootNativeProxyFlags.directConnection!==nativeRes.directConnection)
+    );
     const restartRecommended=Boolean(
-      bootConnectorProxy &&
-      (bootConnectorProxy.mode!==connCfg.mode || bootConnectorProxy.url!==connCfg.url || bootConnectorProxy.bypass!==connCfg.bypass)
+      nativeChanged ||
+      (bootConnectorProxy &&
+        (bootConnectorProxy.mode!==connCfg.mode || bootConnectorProxy.url!==connCfg.url || bootConnectorProxy.bypass!==connCfg.bypass))
     );
     return {ok:true,config:currentProxy,systemProxy:sysProxy,connectorApplied,restartRecommended};
   });

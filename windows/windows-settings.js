@@ -607,11 +607,14 @@
             fillForm(res.config);
           }
           const staleNote=reqVer!==formVersion?'（表单有未保存的新修改）':'';
+          const customSysNote=(res.config?.mode==='custom' && !res.systemProxy?.enabled && !res.systemProxy?.autoConfigUrl)
+            ?'；注意：原生登录仅读取 Windows 系统代理或 TUN'
+            :'';
           if(res.connectorApplied){
-            const restartNote=res.restartRecommended?'；原生登录/令牌刷新建议重启应用以应用新代理':'';
-            setStatus(`已保存并应用（网页与连接器已同步${restartNote}）${staleNote}`,res.restartRecommended||staleNote?'warn':'ok');
+            const restartNote=res.restartRecommended?'；原生登录/令牌刷新建议重启应用以应用新配置':'';
+            setStatus(`已保存并应用（网页与连接器已同步${restartNote}${customSysNote}）${staleNote}`,res.restartRecommended||customSysNote||staleNote?'warn':'ok');
           }else{
-            setStatus(`已保存并应用到网页，但本机任务连接器未同步（请重启应用以使原生登录与连接器生效）${staleNote}`,'warn');
+            setStatus(`已保存并应用到网页，但本机任务连接器未同步（请重启应用以使原生登录与连接器生效${customSysNote}）${staleNote}`,'warn');
           }
         }else{
           setStatus(`保存失败：${res?.error||'无效配置'}`,'err');

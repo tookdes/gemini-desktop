@@ -304,3 +304,39 @@ test('applyChromiumSwitches and applySessionProxy delegate to Electron APIs', as
   assert.equal(received.mode, 'fixed_servers');
   assert.equal(received.proxyRules, makeUrl('http', LOOPBACK, 7890));
 });
+
+test('nativeProxyResolverFlags and syncNativeProxyResolver sync Windows registry flags', () => {
+  assert.deepEqual(proxy.nativeProxyResolverFlags({mode: 'system'}), {enableProxyResolver: 1, directConnection: 0});
+  assert.deepEqual(proxy.nativeProxyResolverFlags({mode: 'custom'}), {enableProxyResolver: 1, directConnection: 0});
+  assert.deepEqual(proxy.nativeProxyResolverFlags({mode: 'direct'}), {enableProxyResolver: 0, directConnection: 1});
+
+  const nonWin = proxy.syncNativeProxyResolver({mode: 'system'}, {platform: 'linux'});
+  assert.equal(nonWin.ok, true);
+  assert.equal(nonWin.skipped, true);
+
+  const calls = [];
+  const winSys = proxy.syncNativeProxyResolver(
+    {mode: 'system'},
+    {
+      platform: 'win32',
+      execFileSync: (bin, args) => { calls.push([bin, args]); },
+    },
+  );
+  assert.equal(winSys.ok, true);
+  assert.equal(winSys.skipped, false);
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0][0], 'reg.exe');
+  assert.deepEqual(calls[0][1], ['add', proxy.NATIVE_PREFS_REG_KEY, '/v', 'EnableProxyResolver', '/t', 'REG_DWORD', '/d', '1', '/f']);
+  assert.deepEqual(calls[1][1], ['add', proxy.NATIVE_PREFS_REG_KEY, '/v', 'DirectConnection', '/t', 'REG_DWORD', '/d', '0', '/f']);
+
+  const failed = proxy.syncNativeProxyResolver(
+    {mode: 'direct'},
+    {
+      platform: 'win32',
+      execFileSync: () => { throw new Error('access denied'); },
+    },
+  );
+  assert.equal(failed.ok, false);
+  assert.equal(failed.enableProxyResolver, 0);
+  assert.equal(failed.directConnection, 1);
+});
