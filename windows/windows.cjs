@@ -25,6 +25,24 @@ let bootNativeProxyFlags=null;
 let tempTestProxyAuth=null;
 let manager, tray, host, pendingTab, granted='', registration='waiting';
 let activeTurns = 0, postTurnTimer = null, turnWatchdog = null, syncThrottlingState = () => {};
+let isQuitting = false, exitWatchdog = null;
+const spawnedChildren = new Set();
+function killSpawnedChildren(){
+  for(const child of [...spawnedChildren]){
+    spawnedChildren.delete(child);
+    try{if(child.exitCode===null && !child.killed) child.kill();}catch{}
+  }
+}
+function armExitWatchdog(delayMs=2500){
+  if(exitWatchdog)return;
+  exitWatchdog=setTimeout(()=>{
+    exitWatchdog=null;
+    killSpawnedChildren();
+    try{tray?.destroy();tray=null;}catch{}
+    try{app.exit(0);}catch{}
+  },delayMs);
+  exitWatchdog.unref?.();
+}
 function loadConsent(){
   try{consentSet=new Set(JSON.parse(fs.readFileSync(consentFile,'utf8')));}catch{consentSet=new Set();}
 }
@@ -77,6 +95,10 @@ function spawn(file,sha){
   const sysProxy=proxyMod.readWindowsSystemProxy();
   const childEnv=proxyMod.applyConnectorStartupEnv({...process.env},proxyMod.toConnectorProxyConfig(currentProxy,sysProxy),originalProxyEnv);
   const child=require('node:child_process').spawn(file,['--stdio'],{stdio:['pipe','pipe','pipe'],windowsHide:true,env:childEnv});
+  spawnedChildren.add(child);
+  const untrack=()=>spawnedChildren.delete(child);
+  child.once('exit',untrack);
+  child.once('error',untrack);
   child.stdin.on('error',()=>{});
   if(child.stderr){
     try{
@@ -160,6 +182,9 @@ function boot() {
   // NOTE: no page-side auto-clicking is injected. The earlier task-mode helper
   // that clicked the model picker was disabled because it could trigger sends.
   app.on('web-contents-created',(_event,wc)=>{
+    wc.on('will-prevent-unload',event=>{
+      if(isQuitting) event.preventDefault();
+    });
     wc.on('before-input-event',(event,key)=>{
       if(!host || key.type!=='keyDown' || key.isAutoRepeat || !key.control || key.meta) return;
       if(key.shift && !key.alt && ['KeyT','KeyU'].includes(key.code)) {
@@ -407,7 +432,7 @@ function ready(api) {
       {label:'脚本管理',click:()=>open('userscripts')},
       {label:'重新加载',click:()=>command('RELOAD')},
       {label:'停用所有脚本',click:()=>manager.disableAllScripts({reloadPages:true})},
-      {type:'separator'},{label:'退出',click:()=>command('QUIT')},
+      {type:'separator'},{label:'退出',click:()=>{isQuitting=true;armExitWatchdog(2500);command('QUIT');}},
     ]));
   } catch(error) { tray?.destroy(); tray=null; console.warn('Tray unavailable:',error.message); }
   // Keep rendering unthrottled while visible OR while a reply turn is actively
@@ -441,17 +466,34 @@ function ready(api) {
     mainWin.on('focus', syncThrottlingState);
   }
   syncThrottlingState();
-  app.once('before-quit',()=>{
-    if(postTurnTimer){clearTimeout(postTurnTimer);postTurnTimer=null;}
-    if(turnWatchdog){clearTimeout(turnWatchdog);turnWatchdog=null;}
-    activeTurns=0;
-    tray?.destroy();tray=null;manager.uninstall();
-  });
+  let cleanedUp = false;
+  const cleanupUi = () => {
+    if (cleanedUp) return;
+    cleanedUp = true;
+    try { tray?.destroy(); } catch {}
+    tray = null;
+    try { manager.uninstall(); } catch {}
+  };
   // Auto-consent + auto-register with adaptive backoff: poll quickly (1.5s)
   // until the active account is authorized, then back off to 15s (and skip
   // work while hidden & already authorized) to avoid main-process wakeups.
   let autoTimer = null;
   let quitting = false;
+  app.on('before-quit',()=>{
+    isQuitting=true;
+    quitting=true;
+    if(autoTimer){clearTimeout(autoTimer);autoTimer=null;}
+    if(postTurnTimer){clearTimeout(postTurnTimer);postTurnTimer=null;}
+    if(turnWatchdog){clearTimeout(turnWatchdog);turnWatchdog=null;}
+    activeTurns=0;
+    armExitWatchdog(2500);
+  });
+  app.on('will-quit',cleanupUi);
+  app.once('quit',()=>{
+    if(exitWatchdog){clearTimeout(exitWatchdog);exitWatchdog=null;}
+    cleanupUi();
+    killSpawnedChildren();
+  });
   const scheduleAutoConsent = delay => {
     if (quitting) return;
     if (autoTimer) clearTimeout(autoTimer);
@@ -485,7 +527,7 @@ function ready(api) {
   if (mainWin && typeof mainWin.on === 'function') {
     mainWin.on('focus', () => { if (!granted) scheduleAutoConsent(300); });
   }
-  app.once('before-quit',()=>{quitting=true;if(autoTimer){clearTimeout(autoTimer);autoTimer=null;}});
+
   if(process.argv.includes('--tasks'))open('tasks');
   if(process.argv.includes('--scripts'))open('userscripts');
 }
