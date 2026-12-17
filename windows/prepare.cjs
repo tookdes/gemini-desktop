@@ -20,6 +20,12 @@ if (crypto.createHash('sha256').update(main).digest('hex') !== 'e6a5720cd07e800e
 const win='require("./windows.cjs")';
 const changes=[
   ['Wd="com.google.gemini.windows"','Wd="local.gemini.enhanced.windows"'],
+  // The first will-quit is prevented by the host. Resume only after it
+  // unwinds, for both a completed log flush and its timeout fallback.
+  ['let i=setTimeout(()=>{hs(),F.app.quit()},500);',`let i=setTimeout(()=>{hs(),${win}.finishQuit()},500);`],
+  ['clearTimeout(i),hs(),F.app.quit()',`clearTimeout(i),hs(),${win}.finishQuit()`],
+  ['F.app.requestSingleInstanceLock()',`F.app.requestSingleInstanceLock(${win}.launchInfo())`],
+  ['F.app.on("second-instance",(n,i)=>{',`F.app.on("second-instance",(n,i,_cwd,info)=>{if(${win}.relaunchIfQuitting(info))return;`],
   // Use the native OAuth UI: a web-only login cannot authorize the official connector.
   ['function fU(){return jd(ue.ENABLE_NATIVE_SIGN_IN,!1)}','function fU(){return !process.argv.includes("--web-login")}'],
   // The web app reads the desktop flag cache (gemini:get-cached-flags) to decide

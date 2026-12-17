@@ -25,23 +25,106 @@ let bootNativeProxyFlags=null;
 let tempTestProxyAuth=null;
 let manager, tray, host, pendingTab, granted='', registration='waiting';
 let activeTurns = 0, postTurnTimer = null, turnWatchdog = null, syncThrottlingState = () => {};
-let isQuitting = false, exitWatchdog = null;
+let isQuitting = false, relaunchQueued = false;
+let autoTimer = null, exitWatchdog = null, resumeTimer = null;
+const taskHash='__INVENTORY_HASH__';
 const spawnedChildren = new Set();
+function trackChild(child){
+  liveChildren(); // a previously disconnected host may have removed its listeners
+  spawnedChildren.add(child);
+  const untrack=()=>spawnedChildren.delete(child);
+  child.once('exit',untrack);
+  child.once('close',untrack);
+  // An error (e.g. a failed kill) does not mean the process has exited.
+  child.once('error',()=>{if(!child.pid)untrack();});
+}
+function liveChildren(){
+  for(const child of spawnedChildren){
+    if(child.exitCode!=null || child.signalCode!=null) spawnedChildren.delete(child);
+  }
+  return spawnedChildren.size;
+}
 function killSpawnedChildren(){
-  for(const child of [...spawnedChildren]){
-    spawnedChildren.delete(child);
-    try{if(child.exitCode===null && !child.killed) child.kill();}catch{}
+  liveChildren();
+  for(const child of spawnedChildren){
+    if(child.killed)continue;
+    if(!child.listenerCount('error'))child.once('error',()=>{});
+    try{child.kill();}catch{}
   }
 }
-function armExitWatchdog(delayMs=2500){
-  if(exitWatchdog)return;
+let cleanedUp=false;
+function cleanupUi(){
+  if(cleanedUp)return;
+  cleanedUp=true;
+  try{tray?.destroy();}catch{}
+  tray=null;
+  try{manager?.uninstall();}catch{}
+  // The pinned app uses BaseWindow, which does not own the lifetime of
+  // its WebContentsViews. This runs only on app quit, never on hide-to-tray.
+  let contents;
+  try{contents=electron.webContents.getAllWebContents();}catch{return;}
+  for(const wc of contents){
+    try{if(!wc.isDestroyed())wc.close({waitForBeforeUnload:false});}catch{}
+  }
+}
+function beginQuit(){
+  if(isQuitting)return;
+  isQuitting=true;
+  clearTimeout(autoTimer);
+  clearTimeout(postTurnTimer);
+  clearTimeout(turnWatchdog);
+  autoTimer=postTurnTimer=turnWatchdog=null;
+  activeTurns=0;
   exitWatchdog=setTimeout(()=>{
-    exitWatchdog=null;
     killSpawnedChildren();
-    try{tray?.destroy();tray=null;}catch{}
-    try{app.exit(0);}catch{}
-  },delayMs);
-  exitWatchdog.unref?.();
+    cleanupUi();
+    app.exit(0);
+  },2500);
+  // Native shutdown can block Electron's event loop, including after 'quit'.
+  // Only the primary instance starts the short-lived, parent-only backstop.
+  if(!host || process.platform!=='win32')return;
+  try{
+    const file=path.join(path.dirname(process.execPath),'EnhancedTasks.exe');
+    if(!verifyHashSync(file,taskHash))throw Error('Enhanced Tasks integrity check failed');
+    const watch=require('node:child_process').spawn(file,['--watch-quit'],{stdio:'ignore',windowsHide:true});
+    watch.on('error',err=>console.warn('Quit guard unavailable:',err.message));
+    watch.unref();
+  }catch(err){console.warn('Quit guard unavailable:',err.message);}
+}
+function finishQuit(){
+  // Both vendor bundles prevent the first will-quit and flush logs before
+  // calling quit again. Don't re-enter Electron in that same event/microtask.
+  // The host also sends BYE and removes all child listeners. Give the Go
+  // cleanup a bounded grace period based on process state, not those listeners.
+  if(resumeTimer)return;
+  const deadline=Date.now()+1500;
+  function resume(){
+    if(liveChildren() && Date.now()<deadline){
+      resumeTimer=setTimeout(resume,25);
+      return;
+    }
+    killSpawnedChildren();
+    app.quit();
+  }
+  resumeTimer=setTimeout(resume,0);
+}
+const launchFlag=arg=>arg==='--web-login'||arg==='--safe-mode';
+function launchInfo(){
+  // Electron's second-instance argv includes Chromium switches added during
+  // boot. Forward only plain desktop launches and the two supported modes.
+  const args=process.argv.slice(1).filter(a=>!a.startsWith('--original-process-start-time='));
+  return {launch:args.every(launchFlag)?args:null};
+}
+function relaunchIfQuitting(info){
+  // Once the window has closed the original second-instance handler is a
+  // no-op. Queue one fresh launch, without opening two copies of the profile.
+  const args=info?.launch;
+  if(!isQuitting||!Array.isArray(args)||!args.every(launchFlag))return false;
+  if(!relaunchQueued){
+    try{relaunchQueued=app.relaunch({args})!==false;}
+    catch(err){console.warn('Relaunch unavailable:',err.message);}
+  }
+  return true;
 }
 function loadConsent(){
   try{consentSet=new Set(JSON.parse(fs.readFileSync(consentFile,'utf8')));}catch{consentSet=new Set();}
@@ -91,14 +174,12 @@ function notify(status,accountKey){
   if(['registered','registration-failed','waiting'].includes(status)) registration=status;
 }
 function spawn(file,sha){
+  if(isQuitting)throw Error('Gemini Enhanced is quitting');
   if(!verifyHashSync(file,sha))throw Error('Enhanced Tasks integrity check failed. Rebuild the preview.');
   const sysProxy=proxyMod.readWindowsSystemProxy();
   const childEnv=proxyMod.applyConnectorStartupEnv({...process.env},proxyMod.toConnectorProxyConfig(currentProxy,sysProxy),originalProxyEnv);
   const child=require('node:child_process').spawn(file,['--stdio'],{stdio:['pipe','pipe','pipe'],windowsHide:true,env:childEnv});
-  spawnedChildren.add(child);
-  const untrack=()=>spawnedChildren.delete(child);
-  child.once('exit',untrack);
-  child.once('error',untrack);
+  trackChild(child);
   child.stdin.on('error',()=>{});
   if(child.stderr){
     try{
@@ -132,6 +213,14 @@ async function applyProxyToAllSessions(cfg){
 }
 
 function boot() {
+  app.once('before-quit',beginQuit);
+  app.once('will-quit',cleanupUi);
+  app.once('quit',()=>{
+    clearTimeout(exitWatchdog);
+    clearTimeout(resumeTimer);
+    cleanupUi();
+    killSpawnedChildren();
+  });
   fs.mkdirSync(logs, {recursive:true});
   fs.mkdirSync(crashes, {recursive:true});
   loadConsent();
@@ -363,7 +452,7 @@ function register(ipc, authorized) {
     }catch{return {error:'input'};}
   });
   ipc.handleIpc('settings:enhanced-inventory',async(ev,folder)=>{
-    if(!guard(ev)||!host)return null;
+    if(isQuitting||!guard(ev)||!host)return null;
     let selected;
     if(folder!==undefined){
       if(!await bridge.mounted(host,granted,folder)||!guard(ev))return {error:'not-mounted'};
@@ -377,13 +466,15 @@ function register(ipc, authorized) {
     }
     const file=path.join(path.dirname(process.execPath),'EnhancedTasks.exe');
     let okHash=false;
-    try{okHash=await verifyHashAsync(file,'__INVENTORY_HASH__');}catch{okHash=false;}
+    try{okHash=await verifyHashAsync(file,taskHash);}catch{okHash=false;}
+    if(isQuitting)return {error:'quitting'};
     if(!okHash)return {error:'integrity'};
     return new Promise(resolve=>{
       const child=require('node:child_process').execFile(file,['--inventory'],{windowsHide:true,timeout:9000,maxBuffer:2*1024*1024},(error,out)=>{
         if(error)return resolve({error:'failed'});
         try{resolve(JSON.parse(out))}catch{resolve({error:'invalid'})}
       });
+      trackChild(child);
       child.stdin.on('error',()=>{});
       child.stdin.end(JSON.stringify({folder:selected}));
     });
@@ -418,6 +509,7 @@ function menu(wc,params) {
   return manager.buildContextMenuItems({webContents:wc,params,includeDevTools:manager.isDevToolsMenuEnabled(),includeRefresh:false,locale:'zh'});
 }
 function ready(api) {
+  if(isQuitting)return;
   host=api;
   const command=cmd=>host.command({cmd});
   manager.attachRenderThrottle(host.mainWindow());
@@ -432,7 +524,7 @@ function ready(api) {
       {label:'脚本管理',click:()=>open('userscripts')},
       {label:'重新加载',click:()=>command('RELOAD')},
       {label:'停用所有脚本',click:()=>manager.disableAllScripts({reloadPages:true})},
-      {type:'separator'},{label:'退出',click:()=>{isQuitting=true;armExitWatchdog(2500);command('QUIT');}},
+      {type:'separator'},{label:'退出',click:()=>{if(!isQuitting){beginQuit();command('QUIT');}}},
     ]));
   } catch(error) { tray?.destroy(); tray=null; console.warn('Tray unavailable:',error.message); }
   // Keep rendering unthrottled while visible OR while a reply turn is actively
@@ -466,43 +558,18 @@ function ready(api) {
     mainWin.on('focus', syncThrottlingState);
   }
   syncThrottlingState();
-  let cleanedUp = false;
-  const cleanupUi = () => {
-    if (cleanedUp) return;
-    cleanedUp = true;
-    try { tray?.destroy(); } catch {}
-    tray = null;
-    try { manager.uninstall(); } catch {}
-  };
   // Auto-consent + auto-register with adaptive backoff: poll quickly (1.5s)
   // until the active account is authorized, then back off to 15s (and skip
   // work while hidden & already authorized) to avoid main-process wakeups.
-  let autoTimer = null;
-  let quitting = false;
-  app.on('before-quit',()=>{
-    isQuitting=true;
-    quitting=true;
-    if(autoTimer){clearTimeout(autoTimer);autoTimer=null;}
-    if(postTurnTimer){clearTimeout(postTurnTimer);postTurnTimer=null;}
-    if(turnWatchdog){clearTimeout(turnWatchdog);turnWatchdog=null;}
-    activeTurns=0;
-    armExitWatchdog(2500);
-  });
-  app.on('will-quit',cleanupUi);
-  app.once('quit',()=>{
-    if(exitWatchdog){clearTimeout(exitWatchdog);exitWatchdog=null;}
-    cleanupUi();
-    killSpawnedChildren();
-  });
   const scheduleAutoConsent = delay => {
-    if (quitting) return;
+    if (isQuitting) return;
     if (autoTimer) clearTimeout(autoTimer);
     autoTimer = setTimeout(runAutoConsent, delay);
     autoTimer.unref?.();
   };
   const runAutoConsent = () => {
     autoTimer = null;
-    if (quitting || !host) return;
+    if (isQuitting || !host) return;
     const win = host.mainWindow();
     const hidden = !!(win && !win.isDestroyed?.() && typeof win.isVisible === 'function' && !win.isVisible());
     const key = host.account();
@@ -532,6 +599,7 @@ function ready(api) {
   if(process.argv.includes('--scripts'))open('userscripts');
 }
 function turn(enabled, phase) {
+  if (isQuitting) return;
   if (phase === 'complete') {
     activeTurns = Math.max(0, activeTurns - 1);
     if (activeTurns === 0) {
@@ -557,4 +625,4 @@ function turn(enabled, phase) {
   turnWatchdog.unref?.();
   syncThrottlingState();
 }
-module.exports={turn,tool:msg=>{if(granted)activity.tool(msg)},nativeForced:()=>!process.argv.includes('--web-login'),boot,register,open,ready,menu,logs,crashes,stateDir,consented,notify,stream,spawn,hasTray:()=>!!tray};
+module.exports={launchInfo,finishQuit,relaunchIfQuitting,turn,tool:msg=>{if(granted)activity.tool(msg)},nativeForced:()=>!process.argv.includes('--web-login'),boot,register,open,ready,menu,logs,crashes,stateDir,consented,notify,stream,spawn,hasTray:()=>!!tray};

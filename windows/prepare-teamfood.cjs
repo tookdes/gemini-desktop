@@ -22,6 +22,12 @@ const taskExe=path.resolve(root,'../../EnhancedTasks.exe');
 const taskHash=crypto.createHash('sha256').update(fs.readFileSync(taskExe)).digest('hex');
 const changes=[
   ['Wd="com.google.gemini.windows"','Wd="local.gemini.enhanced.windows"'],
+  // The first will-quit is prevented by the host. Resume only after it
+  // unwinds, for both a completed log flush and its timeout fallback.
+  ['let i=setTimeout(()=>{fs(),F.app.quit()},500);',`let i=setTimeout(()=>{fs(),${win}.finishQuit()},500);`],
+  ['clearTimeout(i),fs(),F.app.quit()',`clearTimeout(i),fs(),${win}.finishQuit()`],
+  ['F.app.requestSingleInstanceLock()',`F.app.requestSingleInstanceLock(${win}.launchInfo())`],
+  ['F.app.on("second-instance",(n,i)=>{',`F.app.on("second-instance",(n,i,_cwd,info)=>{if(${win}.relaunchIfQuitting(info))return;`],
   // Native OAuth UI unless --web-login (teamfood names the gate cU instead of fU).
   ['function cU(){return jd(ue.ENABLE_NATIVE_SIGN_IN,!1)}','function cU(){return !process.argv.includes("--web-login")}'],
   // Force the desktop flag cache the web app reads for local folders / client tools.

@@ -7,7 +7,7 @@
 1. 退出其他 Gemini 客户端。完整解压后双击 `Start Gemini.cmd`（或直接运行 `Gemini Enhanced.exe`）。若登录提示超时，改用 `Start Gemini - Proxy.cmd`，它只在本次启动时沿用 Windows 已启用的本机回环代理（支持 `127.0.0.1:port` 及 `http=...;https=...` 多协议格式）。右上角提供 **Tasks**、**脚本** 两个入口。
 2. 关闭设置，在桌面登录页通过系统浏览器完成 Google 授权。登录后会**自动**授权并注册设备，已连接文件夹按账号持久保存，重启后自动恢复。若手动点击「断开本次连接」，本次会话不会再自动重连，直到你再次点击「启用文件任务」。
 3. 点击 **添加文件夹**，选择一个要交给任务访问的本地目录。等到提示「Google 已注册」后，即可在对话中使用本机任务工具。
-4. 关闭窗口会留在系统托盘，要完全结束请选择托盘菜单中的「退出」。
+4. 关闭窗口会留在系统托盘，要完全结束请选择托盘菜单中的「退出」。退出过程中再次双击图标，会等旧实例结束后重新打开。此时可能短暂看到 `EnhancedTasks.exe --watch-quit`，它只等待启动它的本次主进程，8 秒后仍未退出才强制结束该实例。
 
 ## 支持的本地任务能力与安全边界
 
@@ -41,7 +41,7 @@
 - 构建正式版（Prod 1.27.4）：`python -B windows/build.py`
 - 构建 Teamfood 版（Teamfood 1.27.2，必要时自动调用 `windows/fetch_teamfood.py`）：`python -B windows/build.py --teamfood`
 - 仅构建并测试 Go 连接器：`python -B windows/connector_build.py`
-- 运行 Node 单元测试：`node --test windows/enhance.test.cjs gemini-desktop-bin/linux-userscripts.test.cjs gemini-desktop-bin/linux-render-throttle.test.cjs`
+- 运行 Node 单元测试：`node --test windows/enhance.test.cjs windows/quit.test.cjs gemini-desktop-bin/linux-userscripts.test.cjs gemini-desktop-bin/linux-render-throttle.test.cjs`
 - 运行界面冒烟测试：`python -B windows/smoke.py`
 
 环境要求：Windows x64、Python 3.11+、Node 22+、Go 1.26+。

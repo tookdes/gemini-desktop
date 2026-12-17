@@ -95,6 +95,10 @@ func (w *rotatingFileWriter) Close() error {
 
 // No standalone credentials, configurable server, shell, or remote command mode.
 func main() {
+	if len(os.Args) == 2 && os.Args[1] == "--watch-quit" {
+		watchQuit()
+		return
+	}
 	if len(os.Args) == 2 && os.Args[1] == "--inventory" {
 		runInventory()
 		return
