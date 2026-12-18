@@ -25,7 +25,7 @@ let bootNativeProxyFlags=null;
 let tempTestProxyAuth=null;
 let manager, tray, host, pendingTab, granted='', registration='waiting';
 let activeTurns = 0, postTurnTimer = null, turnWatchdog = null, syncThrottlingState = () => {};
-let isQuitting = false, exitWatchdog = null;
+let isQuitting = false, exitWatchdog = null, hardExitTimer = null;
 const spawnedChildren = new Set();
 function killSpawnedChildren(){
   for(const child of [...spawnedChildren]){
@@ -33,12 +33,22 @@ function killSpawnedChildren(){
     try{if(child.exitCode===null && !child.killed) child.kill();}catch{}
   }
 }
+function armHardExit(delayMs=1500){
+  if(hardExitTimer)return;
+  hardExitTimer=setTimeout(()=>{
+    hardExitTimer=null;
+    killSpawnedChildren();
+    try{process.exit(0);}catch{}
+  },delayMs);
+  hardExitTimer.unref?.();
+}
 function armExitWatchdog(delayMs=2500){
   if(exitWatchdog)return;
   exitWatchdog=setTimeout(()=>{
     exitWatchdog=null;
     killSpawnedChildren();
     try{tray?.destroy();tray=null;}catch{}
+    armHardExit(500);
     try{app.exit(0);}catch{}
   },delayMs);
   exitWatchdog.unref?.();
@@ -466,10 +476,38 @@ function ready(api) {
     mainWin.on('focus', syncThrottlingState);
   }
   syncThrottlingState();
+  let autoTimer = null;
+  let resumeReconnectTimer = null;
+  let quitting = false;
+  const scheduleResumeReconnect = () => {
+    if (quitting || !host) return;
+    if (resumeReconnectTimer) clearTimeout(resumeReconnectTimer);
+    resumeReconnectTimer = setTimeout(() => {
+      resumeReconnectTimer = null;
+      if (quitting || !host) return;
+      try { host.refreshToken?.(); } catch {}
+      const key = granted || host.account?.() || '';
+      if (key && granted === key && typeof host.reregisterDevice === 'function') {
+        void Promise.resolve(host.reregisterDevice(key)).catch(() => {});
+      }
+      scheduleAutoConsent(1500);
+    }, 1500);
+    resumeReconnectTimer.unref?.();
+  };
+  const pm = electron.powerMonitor;
+  if (pm && typeof pm.on === 'function') {
+    pm.on('resume', scheduleResumeReconnect);
+    pm.on('unlock-screen', scheduleResumeReconnect);
+  }
   let cleanedUp = false;
   const cleanupUi = () => {
     if (cleanedUp) return;
     cleanedUp = true;
+    if (resumeReconnectTimer) { clearTimeout(resumeReconnectTimer); resumeReconnectTimer = null; }
+    if (pm && typeof pm.removeListener === 'function') {
+      pm.removeListener('resume', scheduleResumeReconnect);
+      pm.removeListener('unlock-screen', scheduleResumeReconnect);
+    }
     try { tray?.destroy(); } catch {}
     tray = null;
     try { manager.uninstall(); } catch {}
@@ -477,12 +515,11 @@ function ready(api) {
   // Auto-consent + auto-register with adaptive backoff: poll quickly (1.5s)
   // until the active account is authorized, then back off to 15s (and skip
   // work while hidden & already authorized) to avoid main-process wakeups.
-  let autoTimer = null;
-  let quitting = false;
   app.on('before-quit',()=>{
     isQuitting=true;
     quitting=true;
     if(autoTimer){clearTimeout(autoTimer);autoTimer=null;}
+    if(resumeReconnectTimer){clearTimeout(resumeReconnectTimer);resumeReconnectTimer=null;}
     if(postTurnTimer){clearTimeout(postTurnTimer);postTurnTimer=null;}
     if(turnWatchdog){clearTimeout(turnWatchdog);turnWatchdog=null;}
     activeTurns=0;
@@ -493,6 +530,7 @@ function ready(api) {
     if(exitWatchdog){clearTimeout(exitWatchdog);exitWatchdog=null;}
     cleanupUi();
     killSpawnedChildren();
+    armHardExit(1500);
   });
   const scheduleAutoConsent = delay => {
     if (quitting) return;
