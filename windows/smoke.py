@@ -12,7 +12,8 @@ if __name__ == '__main__':
         shutil.copytree(OUT/'resources'/'app',test/'resources'/'app',dirs_exist_ok=True)
     shutil.copyfile(OUT/'EnhancedTasks.exe',test/'EnhancedTasks.exe')
     shutil.copyfile(OUT/'GEMINI_BUILD_INFO.txt',test/'GEMINI_BUILD_INFO.txt')
-    shutil.copyfile(WIN / 'smoke.cjs',test/'smoke.cjs')
+    for name in ('smoke.cjs', 'task-mode.smoke.cjs', 'batch-delete.smoke.cjs'):
+        shutil.copyfile(WIN / name, test / name)
     src = test / 'resources' / 'app' / 'src'
     main = src / 'main.js'
     build_info = (test / 'GEMINI_BUILD_INFO.txt').read_text(encoding='utf8', errors='replace')

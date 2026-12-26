@@ -938,6 +938,8 @@ test('bundled built-in scripts have valid metadata, i18n, and syntax', () => {
     assert.ok(filenames.includes('export-chat.js'));
     assert.ok(filenames.includes('auto-scroll-bottom.js'));
     assert.ok(filenames.includes('perf-long-chat.js'));
+    assert.equal(builtins.find(s => s.filename === 'default-tasks-mode.js')?.target, 'all');
+    assert.equal(builtins.find(s => s.filename === 'batch-delete-chats.js')?.target, 'main');
     assert.ok(filenames.includes('auto-allow-actions.js'));
 
     const messages = mgr.getState().messages;

@@ -25,7 +25,7 @@ const DEFAULT_ACCELERATOR = 'Control+Alt+Y';
 // to build the context menu from another module scope.
 let activeManager = null;
 
-// The three bundled userscripts. Filenames are stable in `userscripts/`.
+// Bundled userscripts. Filenames are stable in `userscripts/`.
 const BUILTIN_SCRIPTS = [
   {
     filename: 'wide-chat.js',
@@ -45,6 +45,18 @@ const BUILTIN_SCRIPTS = [
     defaultEnabled: false,
     risky: true,
     labels: {zh: '自动允许全部操作', en: 'Auto Allow Actions'},
+  },
+  {
+    filename: 'default-tasks-mode.js',
+    match: /default[-_]?tasks[-_]?mode/i,
+    defaultEnabled: false,
+    labels: {zh: '默认使用任务模式', en: 'Default to Tasks Mode'},
+  },
+  {
+    filename: 'batch-delete-chats.js',
+    match: /batch[-_]?delete[-_]?chats/i,
+    defaultEnabled: false,
+    labels: {zh: '多选会话并批量删除', en: 'Multi-select Conversations'},
   },
   {
     filename: 'hide-suggestions.js',

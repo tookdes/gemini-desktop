@@ -56,8 +56,21 @@ async function run(){
   result.scripts=await js(`({active:document.querySelector('.tab-content.active')?.id,text:document.getElementById('pane-userscripts')?.innerText.slice(0,500)})`);
   await image('scripts');
   result.config=JSON.parse(fs.readFileSync(path.join(profile,'Gemini Enhanced','gemini-userscripts','userscripts.json'),'utf8')).enabledBuiltins;
+  if (result.config.includes('default-tasks-mode.js')) throw Error('Default Tasks must be opt-in');
+  if (result.config.includes('batch-delete-chats.js')) throw Error('Batch delete must be opt-in');
+  result.taskMode = await require('./task-mode.smoke.cjs')();
+  save();
+  result.batchDelete = await require('./batch-delete.smoke.cjs')();
+  save();
   result.connectorProbe=await require('./resources/app/src/main.js').probe();
-  const pass=result.inventory&&result.connectorProbe==='connected'&&result.stateText?.card&&result.stateText?.live==='false'&&result.dom.active==='pane-tasks'&&result.dom.hasAddFolder&&result.dom.card&&result.scripts.active==='pane-userscripts'&&result.status?.active&&!result.status?.native&&result.status?.bundled&&result.status?.enabled&&result.config.includes('export-chat.js')&&result.config.includes('wide-chat.js')&&result.config.includes('hide-suggestions.js');
+  const pass = result.inventory && result.connectorProbe === 'connected' &&
+    result.stateText?.card && result.stateText?.live === 'false' &&
+    result.dom.active === 'pane-tasks' && result.dom.hasAddFolder && result.dom.card &&
+    result.scripts.active === 'pane-userscripts' && result.status?.active && !result.status?.native &&
+    result.status?.bundled && result.status?.enabled &&
+    ['export-chat.js', 'wide-chat.js', 'hide-suggestions.js'].every(name => result.config.includes(name)) &&
+    result.taskMode?.sends === 0 && result.taskMode?.submits === 0 &&
+    result.batchDelete?.nativeDeletes === 2 && result.batchDelete?.sends === 0;
   clearTimeout(watch);finish(pass?0:1,pass?'passed':'Unexpected state');
 }
 app.whenReady().then(run).catch(err=>finish(1,err.stack.slice(0,500)));

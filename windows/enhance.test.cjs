@@ -18,6 +18,8 @@ const SILENT = {log() {}, warn() {}, error() {}};
 const BUILTIN_FILES = {
   'wide-chat.js': '// @name Full-Width Chat\n// @name:zh-CN 聊天界面全宽显示\nconsole.log("wide");\n',
   'export-chat.js': '// @name Export Conversation\n// @name:zh-CN 导出对话\nconsole.log("export");\n',
+  'default-tasks-mode.js': '// @name Default to Tasks Mode\n// @target all\n',
+  'batch-delete-chats.js': '// @name Multi-select Conversations\n// @name:zh-CN 多选会话并批量删除\n// @target main\n',
   'auto-allow-actions.js': '// @name Auto Allow Actions\n// @name:zh-CN 自动允许全部操作\nconsole.log("auto");\n',
 };
 
@@ -184,6 +186,8 @@ test('buildContextMenuItems returns a Chinese submenu reflecting builtin state',
   assert.equal(byFile.get('wide-chat.js'), true);
   assert.equal(byFile.get('export-chat.js'), true);
   assert.equal(byFile.get('auto-allow-actions.js'), false);
+  assert.equal(byFile.get('default-tasks-mode.js'), false);
+  assert.equal(byFile.get('batch-delete-chats.js'), false);
 
   const reloads = [];
   const devtools = [];
@@ -209,6 +213,18 @@ test('buildContextMenuItems returns a Chinese submenu reflecting builtin state',
   assert.ok(labels.includes('检查元素'));
   assert.ok(labels.includes('打开开发者工具'));
   assert.ok(labels.includes('刷新页面'));
+
+  const tasks = submenu.find(i => i.label === '默认使用任务模式');
+  assert.equal(tasks.type, 'checkbox');
+  assert.equal(tasks.checked, false);
+  tasks.click({checked: true});
+  assert.ok(await waitFor(() => manager.getConfig().enabledBuiltins.includes('default-tasks-mode.js')));
+  const batch = submenu.find(i => i.label === '多选会话并批量删除');
+  assert.equal(batch.type, 'checkbox');
+  assert.equal(batch.checked, false);
+  batch.click({checked: true});
+  assert.ok(await waitFor(() => manager.getConfig().enabledBuiltins.includes('batch-delete-chats.js')));
+  assert.equal(manager.getConfig().enabledBuiltins.includes('auto-allow-actions.js'), false);
 
   // width is a checkbox item seeded as checked
   const wideItem = submenu.find(i => i.label === '聊天界面全宽显示');

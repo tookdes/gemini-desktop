@@ -189,8 +189,8 @@ function boot() {
     registerShortcuts:false, autoThrottle:false, locale:'zh',
     editor:path.join(process.env.SystemRoot,'System32','notepad.exe'),
   });
-  // NOTE: no page-side auto-clicking is injected. The earlier task-mode helper
-  // that clicked the model picker was disabled because it could trigger sends.
+  // Never inject the legacy picker helper. The optional default-tasks-mode
+  // userscript is managed separately and is disabled by default.
   app.on('web-contents-created',(_event,wc)=>{
     wc.on('will-prevent-unload',event=>{
       if(isQuitting) event.preventDefault();

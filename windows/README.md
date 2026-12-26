@@ -1,6 +1,6 @@
 # Gemini Enhanced · Windows x64 便携增强版
 
-基于 Google Gemini Windows 客户端（支持 Prod 1.27.4 与 Teamfood 1.27.2 基线）的本地非官方构建，使用 Electron 45.6.1 与本项目自带的 Windows 本地任务连接器（`EnhancedTasks.exe`）。不是 Google 官方发行版，不会自动更新，不覆盖官方程序，也不需要运行安装器。请勿单独复制可执行文件或将包含 Google 专有资源的整个目录公开再分发。
+基于 Google Gemini Windows 客户端（支持 Prod 1.27.4 与 Teamfood 1.28.5 基线）的本地非官方构建，使用 Electron 45.6.1 与本项目自带的 Windows 本地任务连接器（`EnhancedTasks.exe`）。不是 Google 官方发行版，不会自动更新，不覆盖官方程序，也不需要运行安装器。请勿单独复制可执行文件或将包含 Google 专有资源的整个目录公开再分发。
 
 ## 第一次运行
 
@@ -29,7 +29,9 @@
 ## 脚本与恢复
 
 - `Ctrl+Shift+T` 打开任务设置，`Ctrl+Shift+U` 打开脚本设置。快捷键只在应用内生效。
-- 首次启动默认开启「全宽聊天」、「导出对话」、「隐藏推荐开场白与 Chat 模式」和「长对话渲染加速」，之后均可在脚本页自由开关并持久保留你的选择（从旧版升级时可在脚本页手动勾选新增脚本）。
+- 首次启动默认开启「全宽聊天」、「导出对话」、「隐藏推荐开场白与 Chat 模式」、「长对话渲染加速」和「切换对话自动滚到底部」。升级时保留已有选择。
+- **多选会话并批量删除**（默认关闭）：在脚本页开启后，点侧边栏「多选会话」，点标题勾选或取消，按住 `Shift` 可连续选择。「全选已加载」不包含未加载的历史记录。点「删除已选」并核对标题，确认后脚本会逐条点击 Gemini 的删除菜单和确认按钮。删除不可恢复，「停止」不能撤回已提交的删除。
+- **默认使用任务模式**（默认关闭）：按 `Ctrl+Shift+U` 在脚本页开启，或在右键菜单「Gemini 脚本增强」中勾选。仅在主窗口或 Mini Chat 的空白新对话中尝试一次；已有对话、草稿、附件、生成中或无法安全识别按钮时跳过。仍可手动切回对话模式，与自动允许操作无关。
 - **自动允许全部操作** 默认关闭，可在脚本页手动开启或按 `Ctrl+Alt+Y` 切换。它会自动批准符合规则的网页操作，存在实际副作用，仅在信任当前任务时开启。
 - 异常时请先从托盘退出，再运行 `Safe Mode.cmd`，在脚本页禁用问题脚本后正常重启。
 - Electron 会话和增强设置在 `%APPDATA%\Gemini Enhanced`。本应用不会接管官方更新器、开机自启或后台快捷键程序。
@@ -39,9 +41,9 @@
 在仓库根目录运行：
 
 - 构建正式版（Prod 1.27.4）：`python -B windows/build.py`
-- 构建 Teamfood 版（Teamfood 1.27.2，必要时自动调用 `windows/fetch_teamfood.py`）：`python -B windows/build.py --teamfood`
+- 构建 Teamfood 版（Teamfood 1.28.5，必要时自动调用 `windows/fetch_teamfood.py`）：`python -B windows/build.py --teamfood`
 - 仅构建并测试 Go 连接器：`python -B windows/connector_build.py`
-- 运行 Node 单元测试：`node --test windows/enhance.test.cjs gemini-desktop-bin/linux-userscripts.test.cjs gemini-desktop-bin/linux-render-throttle.test.cjs`
+- 运行单元测试：`node --test windows/*.test.cjs gemini-desktop-bin/*.test.cjs`、`python -B -m unittest discover -s windows`。可选的滚动布局测试需要 Playwright 和 Chromium。
 - 运行界面冒烟测试：`python -B windows/smoke.py`
 
 环境要求：Windows x64、Python 3.11+、Node 22+、Go 1.26+。

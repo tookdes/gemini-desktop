@@ -6,7 +6,8 @@ Forked from [`xxnuo/gemini-desktop-linux`](https://github.com/xxnuo/gemini-deskt
 
 ## Windows x64 Portable Enhanced
 
-- **Highlights**: Supports both Prod `1.27.4` and Teamfood `1.27.2` baselines, bundled Windows local Tasks connector (`EnhancedTasks.exe` with file tools, multimodal attachments, Job Object command/Python execution, local & Antigravity MCP, CDP browser tools, Google Drive tools, and Windows path security guards), userscript management (including [`userscripts/hide-suggestions.js`](userscripts/hide-suggestions.js) and [`userscripts/perf-long-chat.js`](userscripts/perf-long-chat.js)), and generation-aware throttling & performance optimizations.
+- **Highlights**: Supports both Prod `1.27.4` and Teamfood `1.28.5` baselines, bundled Windows local Tasks connector (`EnhancedTasks.exe` with file tools, multimodal attachments, Job Object command/Python execution, local & Antigravity MCP, CDP browser tools, Google Drive tools, and Windows path security guards), userscript management (including [`userscripts/hide-suggestions.js`](userscripts/hide-suggestions.js) and [`userscripts/perf-long-chat.js`](userscripts/perf-long-chat.js)), and generation-aware throttling & performance optimizations.
+- **Optional scripts**: Press `Ctrl+Shift+U` to enable [multi-select and batch deletion](userscripts/batch-delete-chats.js) or [default Tasks mode](userscripts/default-tasks-mode.js). Both are off by default.
 - **Quick Build**: Run `python -B windows/build.py --teamfood` (or `python -B windows/build.py`) from the repository root on Windows; output is placed in `dist/GeminiEnhanced/`. See [`windows/README.md`](windows/README.md) for full usage, security boundaries, and test commands.
 
 ## Linux Installation (Upstream)
