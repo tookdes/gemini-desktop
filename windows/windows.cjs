@@ -569,15 +569,53 @@ function ready(api) {
   if(process.argv.includes('--tasks'))open('tasks');
   if(process.argv.includes('--scripts'))open('userscripts');
 }
+// Runs in an isolated renderer world. Inspect only the last turn: a previous
+// answer or a completed thinking panel is not evidence of a rendered reply.
+function replyLayoutState() {
+  const turn = document.querySelectorAll('.conversation-container');
+  const last = turn[turn.length - 1];
+  if (!last) return 'no-turn';
+  const responses = last.querySelectorAll('model-response');
+  const response = responses[responses.length - 1];
+  if (!response) return 'no-response';
+  let state = 'no-body';
+  const thoughts = 'spark-thinking-steps, .spark-thinking-container, model-thoughts, .thoughts-container, .thoughts-wrapper, .thoughts-content, [data-test-id="thoughts-content"]';
+  for (const body of response.querySelectorAll('message-content, .response-container-content .markdown')) {
+    if (body.closest(thoughts)) continue;
+    const el = body.querySelector('.markdown') || body;
+    if (!el.textContent.trim() && !el.querySelector('img[src], video, audio, canvas')) continue;
+    if (el.checkVisibility({opacityProperty:true, visibilityProperty:true, contentVisibilityAuto:true}) && el.getBoundingClientRect().height > 0) {
+      return 'body-layout';
+    }
+    state = 'body-hidden';
+  }
+  return state;
+}
+
+async function checkCompletedReply(wc, url) {
+  try {
+    const current = () => !isQuitting && !wc.isDestroyed() && host.chat() === wc && wc.getURL() === url;
+    if (!wc || !manager.throttle.isGeminiMainPageUrl(url) || !current() || manager.isSafeMode()) return;
+    const state = await wc.executeJavaScriptInIsolatedWorld(1001, [{code:`(${replyLayoutState})()`}]);
+    if (!current() || activeTurns || postTurnTimer) return;
+    if (!['no-turn', 'no-response', 'no-body', 'body-hidden', 'body-layout'].includes(state)) return;
+    // Keep just the latest observation. Never persist page text or identifiers.
+    await fs.promises.writeFile(path.join(logs, 'last-reply.log'), `${new Date().toISOString()} ${state}\n`);
+  } catch { /* Navigation or shutdown can invalidate the renderer mid-check. */ }
+}
+
 function turn(enabled, phase) {
   if (phase === 'complete') {
     activeTurns = Math.max(0, activeTurns - 1);
     if (activeTurns === 0) {
       if (turnWatchdog) { clearTimeout(turnWatchdog); turnWatchdog = null; }
       if (postTurnTimer) clearTimeout(postTurnTimer);
+      const wc = host?.chat?.();
+      const url = wc && !wc.isDestroyed() ? wc.getURL() : null;
       postTurnTimer = setTimeout(() => {
         postTurnTimer = null;
         syncThrottlingState();
+        void checkCompletedReply(wc, url);
       }, 2000);
       postTurnTimer.unref?.();
     }

@@ -3,8 +3,7 @@
 
 // Windows port of the Linux render-throttle helpers from
 // `gemini-desktop-bin/linux.cjs` (`buildRenderThrottleBootstrap` +
-// `attachWindowRenderThrottle`). The logic is intentionally identical so the
-// two platforms behave the same; this copy exists only because linux.cjs is
+// `attachWindowRenderThrottle`). This copy exists because linux.cjs is
 // Linux specific and is not shipped in the Windows bundle.
 //
 // Design goals (matching the Linux original):
@@ -81,79 +80,63 @@ function buildRenderThrottleBootstrap(unfocusedRafIntervalMs = UNFOCUSED_RAF_INT
     ? window.cancelAnimationFrame.bind(window)
     : (id => clearTimeout(id));
 
-  let seq = 0;
-  const entries = new Map();
-  const queuedIds = new Set();
+  // Chromium issues nonnegative handles. Only batched frames need our own
+  // handles; keep them disjoint even after a callback has run or been canceled.
+  let nextQueuedId = -2; // Leave -1 available as a page's "no frame" sentinel.
+  const queued = new Map();
   let unfocused = false;
   let throttleTimer = null;
   let flushRafId = null;
 
   function flushQueued(ts) {
     flushRafId = null;
-    if (queuedIds.size === 0) return;
-    const ids = Array.from(queuedIds);
-    queuedIds.clear();
-    for (let i = 0; i < ids.length; i++) {
-      const id = ids[i];
-      const entry = entries.get(id);
-      if (!entry) continue;
-      entries.delete(id);
+    // Snapshot IDs, not callbacks: one callback may cancel a later one.
+    for (const id of Array.from(queued.keys())) {
+      const cb = queued.get(id);
+      if (!cb) continue;
+      queued.delete(id);
       try {
-        entry.cb(ts);
+        cb.call(window, ts);
       } catch (err) {
         try { console?.error?.('[linux-render-throttle]', err); } catch {}
       }
     }
   }
 
-  function scheduleThrottledFlush() {
-    if (queuedIds.size === 0 || flushRafId !== null || throttleTimer !== null) return;
-    if (typeof document !== 'undefined' && document.hidden) {
+  function scheduleFlush() {
+    if (queued.size > 0 && flushRafId === null) {
       flushRafId = origRAF(flushQueued);
-      return;
     }
-    throttleTimer = setTimeout(() => {
+  }
+
+  function flushOnNextFrame() {
+    if (throttleTimer !== null) {
+      clearTimeout(throttleTimer);
       throttleTimer = null;
-      if (queuedIds.size > 0 && flushRafId === null) {
-        flushRafId = origRAF(flushQueued);
-      }
-    }, INTERVAL_MS);
+    }
+    scheduleFlush();
   }
 
   window.requestAnimationFrame = function throttledRequestAnimationFrame(cb) {
-    if (typeof cb !== 'function') {
+    if (!unfocused || (typeof document !== 'undefined' && document.hidden) || typeof cb !== 'function') {
       return origRAF(cb);
     }
-    const id = ++seq;
-    if (!unfocused || (typeof document !== 'undefined' && document.hidden)) {
-      const entry = {kind: 'native', nativeId: 0, cb};
-      entries.set(id, entry);
-      entry.nativeId = origRAF(ts => {
-        const cur = entries.get(id);
-        if (!cur) return;
-        entries.delete(id);
-        cur.cb(ts);
-      });
-      return id;
+    const id = nextQueuedId--;
+    queued.set(id, cb);
+    if (flushRafId === null && throttleTimer === null) {
+      throttleTimer = setTimeout(() => {
+        throttleTimer = null;
+        scheduleFlush();
+      }, INTERVAL_MS);
     }
-    entries.set(id, {kind: 'queued', nativeId: 0, cb});
-    queuedIds.add(id);
-    scheduleThrottledFlush();
     return id;
   };
 
   window.cancelAnimationFrame = function throttledCancelAnimationFrame(id) {
-    const entry = entries.get(id);
-    if (!entry) {
-      try { return origCAF(id); } catch { return; }
-    }
-    entries.delete(id);
-    if (entry.kind === 'native') {
-      origCAF(entry.nativeId);
-      return;
-    }
-    queuedIds.delete(id);
-    if (queuedIds.size === 0 && throttleTimer !== null) {
+    const handle = Number(id);
+    if (handle >= 0) return origCAF(handle);
+    queued.delete(handle);
+    if (queued.size === 0 && throttleTimer !== null) {
       clearTimeout(throttleTimer);
       throttleTimer = null;
     }
@@ -166,35 +149,11 @@ function buildRenderThrottleBootstrap(unfocusedRafIntervalMs = UNFOCUSED_RAF_INT
       unfocused = flag;
       document?.documentElement?.classList?.toggle?.(UNFOCUSED_CLASS, flag);
     }
-    if (!flag) {
-      if (throttleTimer !== null) {
-        clearTimeout(throttleTimer);
-        throttleTimer = null;
-      }
-      if (queuedIds.size > 0 && flushRafId === null) {
-        flushRafId = origRAF(flushQueued);
-      }
-    }
+    if (!flag) flushOnNextFrame();
   }
 
   if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
-    document.addEventListener('visibilitychange', () => {
-      if (document.hidden) {
-        if (throttleTimer !== null) {
-          clearTimeout(throttleTimer);
-          throttleTimer = null;
-          if (queuedIds.size > 0 && flushRafId === null) {
-            flushRafId = origRAF(flushQueued);
-          }
-        }
-      } else if (queuedIds.size > 0 && flushRafId === null) {
-        if (throttleTimer !== null) {
-          clearTimeout(throttleTimer);
-          throttleTimer = null;
-        }
-        flushRafId = origRAF(flushQueued);
-      }
-    });
+    document.addEventListener('visibilitychange', flushOnNextFrame);
   }
 
   window.__geminiLinuxRenderThrottle = {

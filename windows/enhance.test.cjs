@@ -488,6 +488,111 @@ test('throttle bootstrap is idempotent, passes focused frames, throttles unfocus
   assert.deepEqual(calls, [['resume', 77]]);
 });
 
+test('canceling an old queued frame cannot cancel the next focused reply', () => {
+  const {win, ctx, flushNative} = createFakePageContext();
+  vm.runInContext(throttle.buildRenderThrottleBootstrap(), ctx);
+  const ctrl = win.__geminiLinuxRenderThrottle;
+  ctrl.setUnfocused(true);
+  win.requestAnimationFrame(() => {});
+  const old = win.requestAnimationFrame(() => {});
+  ctrl.setUnfocused(false);
+  flushNative(); // Two queued callbacks shared one native frame.
+
+  let painted = false;
+  win.requestAnimationFrame(() => { painted = true; });
+  win.cancelAnimationFrame(old);
+  flushNative();
+  assert.equal(painted, true);
+});
+
+test('repeat cancellation cannot strand the shared flush on focus', () => {
+  const {win, ctx, flushNative} = createFakePageContext();
+  vm.runInContext(throttle.buildRenderThrottleBootstrap(), ctx);
+  const ctrl = win.__geminiLinuxRenderThrottle;
+  const calls = [];
+  ctrl.setUnfocused(true);
+  const canceled = win.requestAnimationFrame(() => calls.push('canceled'));
+  win.requestAnimationFrame(() => calls.push('reply'));
+  win.cancelAnimationFrame(canceled);
+  ctrl.setUnfocused(false);
+  win.cancelAnimationFrame(canceled);
+  flushNative();
+  assert.deepEqual(calls, ['reply']);
+});
+
+test('frames requested before injection remain independently cancelable', () => {
+  const {win, ctx, flushNative} = createFakePageContext();
+  const calls = [];
+  const before = win.requestAnimationFrame(() => calls.push('before'));
+  vm.runInContext(throttle.buildRenderThrottleBootstrap(), ctx);
+  win.requestAnimationFrame(() => calls.push('after'));
+  win.cancelAnimationFrame(before);
+  flushNative();
+  assert.deepEqual(calls, ['after']);
+});
+
+test('completion checks the latest reply only and stores no chat content', async () => {
+  const timers = new Set();
+  const writes = [];
+  let url = 'https://gemini.google.com/app/private-id';
+  let probes = 0;
+  let bodies = [];
+  const response = {querySelectorAll: () => bodies};
+  const last = {querySelectorAll: () => [response]};
+  const document = {querySelectorAll: () => [null, last]};
+  const wc = {
+    isDestroyed: () => false,
+    getURL: () => url,
+    async executeJavaScriptInIsolatedWorld(world, [{code}]) {
+      assert.equal(world, 1001);
+      probes++;
+      return vm.runInNewContext(code, {document});
+    },
+  };
+  const main = vm.createContext({
+    module: {exports: {}}, hostStub: {chat: () => wc}, throttle,
+    setTimeout(fn) { timers.add(fn); return fn; },
+    clearTimeout(fn) { timers.delete(fn); },
+    require(name) {
+      if (name === 'electron') return {app: {getPath: () => '.'}};
+      if (name === 'node:fs') return {promises: {writeFile: async (file, data) => writes.push([path.basename(file), data])}};
+      return require(name);
+    },
+  });
+  vm.runInContext(fs.readFileSync(path.join(__dirname, 'windows.cjs'), 'utf8'), main);
+  vm.runInContext('host = hostStub; manager = {throttle, isSafeMode: () => false}', main);
+  const {turn} = main.module.exports;
+  const finish = async () => {
+    assert.equal(timers.size, 1);
+    const [fn] = timers;
+    timers.clear();
+    fn();
+    await new Promise(resolve => setImmediate(resolve));
+  };
+  const body = {
+    closest: () => null, querySelector: () => null, textContent: 'private answer',
+    checkVisibility: () => false, getBoundingClientRect: () => ({height: 50}),
+  };
+  bodies = [{...body, closest: () => ({})}]; // Thinking only.
+  turn(true, 'start');
+  turn(true, 'complete');
+  await finish();
+  bodies = [body];
+  turn(true, 'complete');
+  await finish();
+  body.checkVisibility = () => true;
+  turn(true, 'complete');
+  await finish();
+  turn(true, 'complete');
+  url += '-other';
+  await finish();
+  assert.equal(probes, 3);
+  assert.deepEqual(writes.map(([file, data]) => [file, data.replace(/^\S+ /, '').trim()]), [
+    ['last-reply.log', 'no-body'], ['last-reply.log', 'body-hidden'], ['last-reply.log', 'body-layout'],
+  ]);
+  assert.doesNotMatch(JSON.stringify(writes), /private/);
+});
+
 test('attachWindowRenderThrottle injects on dom-ready and honors opt-out env', async t => {
   {
     const win = new EventEmitter();
