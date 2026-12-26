@@ -44,8 +44,8 @@ class Element {
 
 async function fixture(onCommand, {build='prepare.cjs', registered=true}={}) {
   const source=read(build);
-  const deviceCode=source.slice(source.indexOf('listDevices:'),source.indexOf(',status:()=>{const c=LC()'));
-  const methods=vm.runInNewContext('({'+deviceCode+'})',{XC:onCommand});
+  const deviceCode=source.slice(source.indexOf('listDevices:'),source.indexOf(',status:()=>{const c='));
+  const methods=vm.runInNewContext('({'+deviceCode+'})',{[build==='prepare-teamfood.cjs'?'iE':'XC']:onCommand});
   const events={};
   let active='A';
   const host={

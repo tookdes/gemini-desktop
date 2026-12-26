@@ -1,41 +1,21 @@
-"""Fetch and unpack the pinned Windows Teamfood 1.27.2 CRX3 for teamfood builds.
-
-Verifies the pinned SHA-256, extracts the inner NSIS installer, then unpacks
-app.asar, LICENSE, and GEMINI_BUILD_INFO.txt into .tmp/windows/1.27.2.
-"""
+"""Verify and unpack the pinned Windows x64 Teamfood installer without running it."""
 import hashlib
-import io
 import json
 import re
 import struct
-import sys
-import zipfile
+import tempfile
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
-DEST = ROOT / '.tmp' / 'windows' / '1.27.2'
-CRX3 = ('https://dl.google.com/release2/Google%20DeepMind/adpjpo2ppqr6kxrmhi5ixvddioqq_1.27.2/'
-        '-533dd80c-942a-4464-b6a9-2e59428d784e-_1.27.2_all_adgjgb2hyxufhvkbrciodgwo4jvq.crx3')
-SHA = 'e443312d9ae2abb62a8af7d613bf167febbc095d5d26db3554c5c47df8120e80'
+if __package__:
+    from .build import UPSTREAM_TEAMFOOD as DEST, download
+else:
+    from build import UPSTREAM_TEAMFOOD as DEST, download
 
-
-def download(url):
-    import urllib.request
-    print('Downloading', url.rsplit('/', 1)[1], flush=True)
-    req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
-    with urllib.request.urlopen(req, timeout=120) as resp:
-        buf = resp.read()
-    if hashlib.sha256(buf).hexdigest() != SHA:
-        raise ValueError('CRX3 hash mismatch: ' + hashlib.sha256(buf).hexdigest())
-    print('CRX3 verified', len(buf), 'bytes', flush=True)
-    return buf
-
-
-def crx3_zip(buf):
-    pk = buf.find(b'PK\x03\x04')
-    if pk < 0:
-        raise ValueError('No ZIP payload in CRX3')
-    return zipfile.ZipFile(io.BytesIO(buf[pk:]))
+INSTALLER = (
+    'https://dl.google.com/release2/Google%20DeepMind/gqozmeapj4h3zchkspiior56bu_1.28.5/'
+    'GeminiSetup-teamfood-1.28.5_uncompressed.exe',
+    416997256, '402f16b79327a15229cf717f89a833b11a3e5c0b20dd66aeb1737a2385c18baf',
+)
 
 
 def nsis_records(buf):
@@ -95,27 +75,10 @@ def unpack_asar(asar_bytes, loose_entries, dest):
 
 
 def main():
-    crx_path = DEST / 'teamfood.crx3'
-    if crx_path.exists():
-        print('Using cached CRX3', flush=True)
-        crx = crx_path.read_bytes()
-        if hashlib.sha256(crx).hexdigest() != SHA:
-            raise ValueError('Cached CRX3 hash mismatch')
-    else:
-        crx = download(CRX3)
-        DEST.mkdir(parents=True, exist_ok=True)
-        crx_path.write_bytes(crx)
-        print('CRX3 cached', flush=True)
-    with crx3_zip(crx) as archive:
-        names = archive.namelist()
-        exe_name = next((n for n in names if n.endswith('_uncompressed.exe')), None)
-        if not exe_name:
-            print('CRX3 entries:', names, file=sys.stderr)
-            raise ValueError('No uncompressed installer inside CRX3')
-        exe = archive.read(exe_name)
-        print('Extracted', exe_name, len(exe), 'bytes', flush=True)
-    exe_path = DEST / 'GeminiSetup-teamfood-1.27.2_uncompressed.exe'
-    exe_path.write_bytes(exe)
+    if (DEST / 'app' / 'src' / 'main.js').is_file():
+        print('Already unpacked:', DEST)
+        return
+    exe = download(INSTALLER)
     loose = {}
     app_asar = None
     build_info = None
@@ -127,15 +90,17 @@ def main():
             build_info = bytes(content)
     if app_asar is None or build_info is None:
         raise ValueError('app.asar or GEMINI_BUILD_INFO.txt missing from installer')
-    (DEST / 'GEMINI_BUILD_INFO.txt').write_bytes(build_info)
-    if 'LICENSE' in loose:
-        (DEST / 'LICENSE').write_bytes(loose['LICENSE'][0])
-    print('build info:', build_info.decode('ascii').replace('\n', ' | '), flush=True)
-    for name, blobs in loose.items():
-        if name.endswith('.node'):
-            for blob in blobs:
-                print('loose native:', name, len(blob), hashlib.sha256(blob).hexdigest(), flush=True)
-    unpack_asar(app_asar, loose, DEST / 'app')
+    info = dict(line.split('=', 1) for line in build_info.decode('ascii').splitlines() if '=' in line)
+    if (info.get('channel'), info.get('version'), info.get('arch')) != ('teamfood', DEST.name, 'x64'):
+        raise ValueError('Unexpected Teamfood build metadata')
+    DEST.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=DEST.parent, prefix='unpack-') as tmp:
+        stage = Path(tmp) / 'bundle'
+        stage.mkdir()
+        (stage / 'GEMINI_BUILD_INFO.txt').write_bytes(build_info)
+        (stage / 'LICENSE').write_bytes(loose['LICENSE'][0])
+        unpack_asar(app_asar, loose, stage / 'app')
+        stage.rename(DEST)
     print('app unpacked', flush=True)
 
 

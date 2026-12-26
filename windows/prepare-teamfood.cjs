@@ -1,5 +1,5 @@
 'use strict';
-// Exact anchors against the verified teamfood 1.27.2 bundle. Fail closed on changes.
+// Exact anchors against the verified teamfood 1.28.5 bundle. Fail closed on changes.
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
@@ -16,60 +16,59 @@ function patch(text,from,to){
   return text.replace(from,()=>to);
 }
 let main=read('main.js');
-if (crypto.createHash('sha256').update(main).digest('hex') !== '88f1abed3c9540e446ecae6d045acaa00e5e328a6ae9ce6e0b8220b2d0c2daf1') throw Error('Unsupported Gemini build');
+if (crypto.createHash('sha256').update(main).digest('hex') !== 'e3175730810dbef362685cba005307836f69173773ba554ec1ab411cf701e02b') throw Error('Unsupported Gemini build');
 const win='require("./windows.cjs")';
 const taskExe=path.resolve(root,'../../EnhancedTasks.exe');
 const taskHash=crypto.createHash('sha256').update(fs.readFileSync(taskExe)).digest('hex');
 const changes=[
-  ['Wd="com.google.gemini.windows"','Wd="local.gemini.enhanced.windows"'],
-  // Native OAuth UI unless --web-login (teamfood names the gate cU instead of fU).
-  ['function cU(){return jd(ue.ENABLE_NATIVE_SIGN_IN,!1)}','function cU(){return !process.argv.includes("--web-login")}'],
-  // Force the desktop flag cache the web app reads for local folders / client tools.
-  ['let s={...i.rawWizPayload?_s(Ma(i.rawWizPayload)):{},..._s(i.flags)};',`let s={...i.rawWizPayload?_s(Ma(i.rawWizPayload)):{},..._s(i.flags)};${win}.nativeForced()&&(s[ue.ENABLE_NATIVE_SIGN_IN]=!0,s[ue.ENABLE_LOCAL_FILE_SYSTEM]=!0);`],
-  ['vt=Object.freeze({}),Ci={},h.info("flag_cache","Initialized empty Mendel flag cache:"',`vt=Object.freeze(${win}.nativeForced()?{[ue.ENABLE_NATIVE_SIGN_IN]:!0,[ue.ENABLE_LOCAL_FILE_SYSTEM]:!0}:{}),Ci={...vt},h.info("flag_cache","Initialized empty Mendel flag cache:"`],
-  ['n&&(a[ue.ENABLE_NATIVE_SIGN_IN]=!0)',`(n||${win}.nativeForced())&&(a[ue.ENABLE_NATIVE_SIGN_IN]=!0,a[ue.ENABLE_LOCAL_FILE_SYSTEM]=!0)`],
-  ['C&&(w[ue.ENABLE_NATIVE_SIGN_IN]=!0)',`(C||${win}.nativeForced())&&(w[ue.ENABLE_NATIVE_SIGN_IN]=!0,w[ue.ENABLE_LOCAL_FILE_SYSTEM]=!0)`],
-  ['e&&e.init(t)&&v2()',`e&&e.init(t||${win}.logs)&&v2()`],
-  ['r=lO()',`r=${win}.crashes`],
+  ['jf="com.google.gemini.windows"','jf="local.gemini.enhanced.windows"'],
+  ['function NG(){return bl(ie.ENABLE_NATIVE_SIGN_IN,!1)}','function NG(){return !process.argv.includes("--web-login")}'],
+  // Keep cold boot, account changes and live flag refresh in sync.
+  ['let a={...i.rawWizPayload?oa(_l(i.rawWizPayload)):{},...oa(i.flags)};',`let a={...i.rawWizPayload?oa(_l(i.rawWizPayload)):{},...oa(i.flags)};${win}.nativeForced()&&(a[ie.ENABLE_NATIVE_SIGN_IN]=!0,a[ie.ENABLE_LOCAL_FILE_SYSTEM]=!0);`],
+  ['pt=Object.freeze({}),kn={},h.info("flag_cache","Initialized empty Mendel flag cache:"',`pt=Object.freeze(${win}.nativeForced()?{[ie.ENABLE_NATIVE_SIGN_IN]:!0,[ie.ENABLE_LOCAL_FILE_SYSTEM]:!0}:{}),kn={...pt},h.info("flag_cache","Initialized empty Mendel flag cache:"`],
+  ['n&&(a[ie.ENABLE_NATIVE_SIGN_IN]=!0)',`(n||${win}.nativeForced())&&(a[ie.ENABLE_NATIVE_SIGN_IN]=!0,a[ie.ENABLE_LOCAL_FILE_SYSTEM]=!0)`],
+  ['C&&(U[ie.ENABLE_NATIVE_SIGN_IN]=!0)',`(C||${win}.nativeForced())&&(U[ie.ENABLE_NATIVE_SIGN_IN]=!0,U[ie.ENABLE_LOCAL_FILE_SYSTEM]=!0)`],
+  ['e&&e.init(t)&&sq()',`e&&e.init(t||${win}.logs)&&sq()`],
+  ['r=Qx();F.app.setPath("crashDumps",r)',`r=${win}.crashes;F.app.setPath("crashDumps",r)`],
   // No Google updater, auto-start changes, shared helper process, or shortcuts installer.
-  ['Vg(),zH(),F.ipcMain','zH(),F.ipcMain'],
-  ['let d=x==="dev"&&!Yd(),p=y1()','let d=!0,p=y1()'],
-  ['function ks(){','function ks(){return null;'],
-  ['async function tx(){','async function tx(){return false;'],
+  ['Nv(),RV(),F.ipcMain','RV(),F.ipcMain'],
+  ['(P!=="dev"||nh())&&CL(IV)','void 0'],
+  ['let d=P==="dev"&&!nh(),p=kH()','let d=!0,p=kH()'],
+  ['function ma(){','function ma(){return null;'],
+  ['async function eM(){','async function eM(){return false;'],
   ['openAtLogin:!0,disableShortcutInFullScreen','openAtLogin:!1,disableShortcutInFullScreen'],
-  ['function M0(){return pn()||Sr()}',`function M0(){return ${win}.hasTray()}`],
+  ['function pP(){return tn()||Wc()}',`function pP(){return ${win}.hasTray()}`],
   // Our own connector child process and inherited streams; no official helper.
-  ['$G="GeminiConnector.exe"','$G="EnhancedTasks.exe"'],
-  ['i=Ro.spawn(t,n,{windowsHide:!0,stdio:"ignore"})',`i=${win}.spawn(t,"${taskHash}")`],
-  ['function Qa(t,e,n=""){',`function Qa(t,e,n=""){if(!${win}.consented(n,!!t)){t="";e=0;n="";}`],
-  ['let n=e,i=n.cmd',`let n=e,i=n.cmd;if(i==="TASK_STATE"){${win}.notify(n.status,n.account_key);return}if(i==="FILE_TOOL"){${win}.tool(n);return}`],
-  ['function Jx(){',`function Jx(){if(ot&&qe&&!qe.destroyed)return;${win}.notify('waiting');`],
-  ['qe=r,r.on("data"','Nn&&(clearTimeout(Nn),Nn=null),qe=r,r.on("data"'],
-  ['if(qe){qe.removeAllListeners();try{qe.destroy()','if(qe){qe.removeAllListeners();qe.on("error",()=>{});try{qe.destroy()'],
-  ['function Ef(t){let e=await XC(',`function Ef(t){if(!VC())return {mounted:[],attached:[],connectorUnavailable:true};let e=await XC(`],
+  ['V3="GeminiConnector.exe"','V3="EnhancedTasks.exe"'],
+  ['r=ao.spawn(t,i,{windowsHide:!0,stdio:"ignore"})',`r=${win}.spawn(t,"${taskHash}")`],
+  ['function zl(t,e,n=""){',`function zl(t,e,n=""){if(!${win}.consented(n,!!t)){t="";e=0;n="";}`],
+  ['let n=e,i=n.cmd;',`let n=e,i=n.cmd;if(i==="TASK_STATE"){${win}.notify(n.status,n.account_key);return}if(i==="FILE_TOOL"){${win}.tool(n);return}`],
+  ['if(Qe){Qe.removeAllListeners();try{Qe.destroy()',`if(ut&&Qe&&!Qe.destroyed)return;${win}.notify('waiting');if(Qe){Qe.removeAllListeners();Qe.on("error",()=>{});try{Qe.destroy()`],
+  ['Qe=r,r.on("data"','Hn&&(clearTimeout(Hn),Hn=null),Qe=r,r.on("data"'],
+  ['function xh(t){let e=await iE(',`function xh(t){if(!Jb())return {mounted:[],attached:[],connectorUnavailable:true};let e=await iE(`],
   ['...t.accountKey!==void 0?{account_key:t.accountKey}:{}','...t.accountKey!==void 0?{account_key:t.accountKey}:{},...t.command_sandbox!==void 0?{command_sandbox:t.command_sandbox}:{},...t.restrict_file_tools!==void 0?{restrict_file_tools:t.restrict_file_tools}:{},...t.browser_tools!==void 0?{browser_tools:t.browser_tools}:{},...t.browser_script_tools!==void 0?{browser_script_tools:t.browser_script_tools}:{},...t.use_antigravity_mcp!==void 0?{use_antigravity_mcp:t.use_antigravity_mcp}:{},...t.file_backups!==void 0?{file_backups:t.file_backups}:{},...t.proxy_mode!==void 0?{proxy_mode:t.proxy_mode}:{},...t.proxy_url!==void 0?{proxy_url:t.proxy_url}:{},...t.proxy_bypass!==void 0?{proxy_bypass:t.proxy_bypass}:{},...t.device_id!==void 0?{device_id:t.device_id}:{},...t.target_surface!==void 0?{target_surface:t.target_surface}:{}'],
-  ['if(Ne(n)&&!(!t&&Date.now()-Er<Fd))','if(t&&Ne(n))'],
-  ['let o=Lp(A),s=Date.now()-Er>=Fd;','let o=Lp(A),s=!1;'],
-  ['Te.handleIpc("settings:get-all",',`${win}.register(Te,ev=>B(ev,G)),Te.handleIpc("settings:get-all",`],
-  ['Bi(a,e)}}),x==="dev"&&s.push(',`Bi(a,e)}}),s.push(...${win}.menu(e,t)),x==="dev"&&s.push(`],
-  ['ap.onIpc(zY,a),ap.bindWindow(t)',`ap.onIpc("enhanced:open",(ev,tab)=>{if(B(ev,r))${win}.open(tab)}),ap.onIpc(zY,a),ap.bindWindow(t)`],
-  ['vO(oS),d1(Ae)',`${win}.ready({command:oS,mainWindow:yi,settings:()=>G?.webContents,chat:Qn,account:RI,authorize:()=>{da();jy()},refreshToken:()=>{f9()},disconnect:()=>{Qa("",0,"");Xg();jy()},folders:()=>Ef(""),attach:(wc,key,folder)=>UV(wc,key,folder,true),policy:()=>XC({cmd:"LIST_FOLDERS",chat:""}),setPolicy:p=>XC({cmd:"SET_SANDBOX_POLICY",command_sandbox:p.commandSandbox,restrict_file_tools:p.restrictFileTools,browser_tools:p.browserTools,browser_script_tools:p.browserScriptTools,use_antigravity_mcp:p.useAntigravityMcp,file_backups:p.fileBackups}),setProxy:p=>XC({cmd:"SET_PROXY",proxy_mode:p.mode,proxy_url:p.url,proxy_bypass:p.bypass}),listDevices:accountKey=>XC({cmd:"LIST_DEVICES",accountKey}),unregisterDevice:(id,surface,accountKey)=>XC({cmd:"UNREGISTER_DEVICE",device_id:id,target_surface:surface||0,accountKey}),reregisterDevice:accountKey=>XC({cmd:"REREGISTER_DEVICE",accountKey}),status:()=>{const c=LC();return {native:Ae(),enabled:Mn(),authorized:VC(),bundled:c.bundled,running:c.running,connected:c.connected,localFlag:ug(ue.ENABLE_LOCAL_FILE_SYSTEM,true)===ug(ue.ENABLE_LOCAL_FILE_SYSTEM,false)?ug(ue.ENABLE_LOCAL_FILE_SYSTEM,false):null,mode:Kn(),active:!!pe()?.argoLib}}}),d1(Ae)`],
-  ['let o=t.id;if(n==="start"&&nb)',`let o=t.id;if((n==="start"||n==="complete")&&t===Qn())${win}.turn(i,n);if(n==="start"&&nb)`],
+  ['if(ve(n)&&!(!t&&Date.now()-Rn<Xs)','if(t&&ve(n)'],
+  ['let o=cu(A),s=Date.now()-Rn>=Xs;','let o=cu(A),s=!1;'],
+  ['Le.handleIpc("settings:get-all",',`${win}.register(Le,ev=>B(ev,$)),Le.handleIpc("settings:get-all",`],
+  ['rr(a,e)}}),P==="dev"&&s.push(',`rr(a,e)}}),s.push(...${win}.menu(e,t)),P==="dev"&&s.push(`],
+  ['bg.onIpc(vZ,a),bg.bindWindow(t)',`bg.onIpc("enhanced:open",(ev,tab)=>{if(B(ev,r))${win}.open(tab)}),bg.onIpc(vZ,a),bg.bindWindow(t)`],
+  ['lk(ow),AH(ae)',`${win}.ready({command:ow,mainWindow:Di,settings:()=>$?.webContents,chat:pi,account:qO,authorize:()=>{Xa();DS()},refreshToken:()=>{HZ()},disconnect:()=>{zl("",0,"");ju();DS()},folders:()=>xh(""),attach:(wc,key,folder)=>u4(wc,key,folder,true),policy:()=>iE({cmd:"LIST_FOLDERS",chat:""}),setPolicy:p=>iE({cmd:"SET_SANDBOX_POLICY",command_sandbox:p.commandSandbox,restrict_file_tools:p.restrictFileTools,browser_tools:p.browserTools,browser_script_tools:p.browserScriptTools,use_antigravity_mcp:p.useAntigravityMcp,file_backups:p.fileBackups}),setProxy:p=>iE({cmd:"SET_PROXY",proxy_mode:p.mode,proxy_url:p.url,proxy_bypass:p.bypass}),listDevices:accountKey=>iE({cmd:"LIST_DEVICES",accountKey}),unregisterDevice:(id,surface,accountKey)=>iE({cmd:"UNREGISTER_DEVICE",device_id:id,target_surface:surface||0,accountKey}),reregisterDevice:accountKey=>iE({cmd:"REREGISTER_DEVICE",accountKey}),status:()=>{const c=Hb();return {native:ae(),enabled:Yn(),authorized:Jb(),bundled:c.bundled,running:c.running,connected:c.connected,localFlag:Qf(ie.ENABLE_LOCAL_FILE_SYSTEM,true)===Qf(ie.ENABLE_LOCAL_FILE_SYSTEM,false)?Qf(ie.ENABLE_LOCAL_FILE_SYSTEM,false):null,mode:zt(),active:!!Ce()?.argoLib}}}),AH(ae)`],
+  ['let o=t.id;if(n==="start"&&dy.size>0)',`let o=t.id;if((n==="start"||n==="complete")&&t===pi())${win}.turn(i,n);if(n==="start"&&dy.size>0)`],
   // Upstream d68db96: defer app.quit() re-entry out of prevented will-quit microtask.
-  ['finally(()=>{clearTimeout(i),fs(),F.app.quit()})','finally(()=>{clearTimeout(i),fs(),setTimeout(()=>{F.app.quit()},0)})'],
+  ['finally(()=>{clearTimeout(i),Qs(),F.app.quit()})','finally(()=>{clearTimeout(i),Qs(),setTimeout(()=>{F.app.quit()},0)})'],
   // Prevent evicting the main Gemini view after 5 minutes hidden to tray (keeps Tasks sessions alive).
-  ['function DH(){if(Ra(),!M0())return;','function DH(){Ra();return;'],
+  ['function hV(){if(cl(),!pP())return;','function hV(){cl();return;'],
 ];
 function replaceSection(from,to,code){
   const start=main.indexOf(from),end=main.indexOf(to,start+from.length);
   if(start<0||end<0||end-start>5000)throw Error('Unexpected section '+from);
   main=patch(main,main.slice(start,end),code);
 }
-replaceSection('function wf(t){','function AC(){','function wf(t){return !0}'); // no shared task data
-replaceSection('function $x(){','function Yg(){',`function $x(){return ${win}.stateDir}`);
-replaceSection('function Ux(){','function Vg(){','function Ux(){return null}');
-replaceSection('let n=xx();if(n==null&&!Ez())','qe=r,r.on("data"',
-  `if(!nn&&Hg())$c();let r=${win}.stream(nn);if(!r){t(!0);return}`);
+replaceSection('function Nh(t){','function Ah(){','function Nh(t){return !0}'); // no shared task data
+replaceSection('function $M(){','function Dv(){',`function $M(){return gt.join(${win}.stateDir,uj)}`);
+replaceSection('function WM(){','function Nv(){','function WM(){return null}');
+replaceSection('let n=OM();if(n==null&&!Nj())','Qe=r,r.on("data"',
+  `if(!mn&&Oh())Hl();let r=${win}.stream(mn);if(!r){t(!0);return}`);
 for(const [from,to] of changes)main=patch(main,from,to);
 write('main.js',`${win}.boot();\n` + main);
 const scriptEngine=read('linux-userscripts.cjs')
@@ -93,6 +92,6 @@ for(const name of ['windows.cjs','proxy.cjs','task-bridge.cjs','task-mode.js','e
   write(name==='windows-settings.js'?'settings/'+name:name,name==='windows.cjs'?patch(code,'__INVENTORY_HASH__',taskHash):code);
 }
 fs.writeFileSync(path.join(src,'_insert-local-draft.js'),fs.readFileSync(path.join(__dirname,'insert-local-draft.js'),'utf8'));
-const pkg={name:'gemini-enhanced',productName:'Gemini Enhanced',version:'1.27.2',main:'src/main.js',private:true,license:'UNLICENSED'};
+const pkg={name:'gemini-enhanced',productName:'Gemini Enhanced',version:'1.28.5',main:'src/main.js',private:true,license:'UNLICENSED'};
 fs.writeFileSync(path.join(root,'package.json'),JSON.stringify(pkg,null,2)+'\n');
-console.log(`Patched ${changes.length} main-process anchors; Windows 1.27.2 teamfood`);
+console.log(`Patched ${changes.length} main-process anchors; Windows ${pkg.version} teamfood`);

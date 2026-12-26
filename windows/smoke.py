@@ -18,31 +18,32 @@ if __name__ == '__main__':
     build_info = (test / 'GEMINI_BUILD_INFO.txt').read_text(encoding='utf8', errors='replace')
     teamfood = 'teamfood' in build_info
     # No native account access or remote navigation during this isolated UI test.
-    pid_fn, conn_fn, spawn_fn = ('xx()', 'Jx()', '$c()') if teamfood else ('Px()', 'Qx()', 'Dx()')
+    pid_fn, conn_fn, spawn_fn = ('OM()', 'XM()', 'Hl()') if teamfood else ('Px()', 'Qx()', 'Dx()')
+    auth, start, status, request, stop = ('Jb', 'zu', 'Hb', 'iE', 'ju') if teamfood else ('VC', 'Sf', 'LC', 'XC', 'Xg')
     probe = ('''
     module.exports.probe = async function() {
-      if (VC()) return 'not-tested';
+      if (%s()) return 'not-tested';
       try {
-        Sf(); %s;
+        %s(); %s;
         for(let i=0;i<60;i++){
           await new Promise(r=>setTimeout(r,120));
-          if(LC().connected && LC().running) {
+          if(%s().connected && %s().running) {
             const first = %s;
-            const reply = await XC({cmd:'HELLO'});
+            const reply = await %s({cmd:'HELLO'});
             %s;
             await new Promise(r=>setTimeout(r,350));
-            const second = await XC({cmd:'HELLO'});
+            const second = await %s({cmd:'HELLO'});
             return reply?.ok && second?.ok && first===%s ? 'connected' : 'no-reply';
           }
         }
         return 'timeout';
-      } finally {Xg()}
+      } finally {%s()}
     };
-    ''' % (spawn_fn, pid_fn, conn_fn, pid_fn)).encode()
+    ''' % (auth, start, spawn_fn, status, status, pid_fn, request, conn_fn, request, pid_fn, stop)).encode()
     source = main.read_bytes()
-    gate = b'function g9(){if(me)return;' if teamfood else b'function y9(){if(me)return;'
+    gate = b'function VZ(){if(_e)return;' if teamfood else b'function y9(){if(me)return;'
     assert source.count(gate) == 1, gate
-    source = source.replace(gate, gate.replace(b'if(me)return;', b'return;', 1))
+    source = source.replace(gate, gate.split(b'{')[0] + b'{return;')
     main.write_bytes(b"require('../../../smoke.cjs');\n" + source + probe)
     import os, json, time
     env = os.environ.copy()
