@@ -68,6 +68,16 @@ const I18N = {
     zh_TW: '長對話若有較早歷史未載入，請先捲動至頂部後再匯出',
     en: 'For long chats, scroll to the top first if older messages are not loaded',
   },
+  loading_history: {
+    zh_CN: '正在加载完整对话历史（已加载 $1 轮）…',
+    zh_TW: '正在載入完整對話歷史（已載入 $1 輪）…',
+    en: 'Loading full conversation history ($1 turns loaded)...',
+  },
+  history_loaded: {
+    zh_CN: '已自动加载全部 $1 轮对话',
+    zh_TW: '已自動載入全部 $1 輪對話',
+    en: 'Loaded all $1 turns',
+  },
   section_format: {
     zh_CN: '导出格式',
     zh_TW: '匯出格式',
@@ -1491,8 +1501,258 @@ let prefs = loadPrefs();
 let modalEl = null;
 let toastEl = null;
 let toastTimer = null;
+let cancelHistoryLoad = null;
+const pendingTimers = new Map();
 const revokeTimers = new Set();
 const objectUrls = new Set();
+
+function trackTimeout(fn, delayMs) {
+  const id = setTimeout(() => {
+    pendingTimers.delete(id);
+    fn();
+  }, delayMs);
+  pendingTimers.set(id, fn);
+  return id;
+}
+
+function sleepCancelable(ms, isCancelled) {
+  return new Promise(resolve => {
+    if (isCancelled?.()) return resolve(true);
+    const id = trackTimeout(() => resolve(Boolean(isCancelled?.())), ms);
+    void id;
+  });
+}
+
+const HISTORY_LOADER_SELECTOR =
+  'mat-progress-bar, mat-progress-spinner, [role="progressbar"], .loading-history-spinner, bard-loading-indicator';
+const HISTORY_LOADER_IGNORE_ANCESTOR =
+  'user-query, model-response, bard-sidenav, side-navigation-content';
+
+function findChatHistoryScroller(doc = document) {
+  const direct = queryFirst(doc, [
+    'infinite-scroller[data-test-id="chat-history-container"]',
+    '#chat-history infinite-scroller',
+    'chat-window infinite-scroller',
+  ]);
+  if (direct) return direct;
+
+  if (typeof doc.querySelector === 'function') {
+    try {
+      const turn = doc.querySelector('user-query, model-response');
+      const ancestor = turn ? closestSelector(turn, 'infinite-scroller') : null;
+      if (ancestor) return ancestor;
+    } catch {}
+  }
+
+  if (typeof doc.querySelectorAll === 'function') {
+    try {
+      for (const el of doc.querySelectorAll('infinite-scroller')) {
+        if (el.querySelector?.('user-query, model-response')) return el;
+      }
+    } catch {}
+  }
+
+  return null;
+}
+
+function snapshotTurns(scroller) {
+  const root = scroller && typeof scroller.querySelectorAll === 'function' ? scroller : document;
+  const all = typeof root.querySelectorAll === 'function'
+    ? [...root.querySelectorAll('user-query, model-response')]
+    : [];
+  const nodes = all.filter(n => !matchesSelector(n, 'pending-request') && !closestSelector(n, 'pending-request'));
+  const roles = nodes.map(n => ({
+    role: String(n.tagName || '').toLowerCase() === 'user-query' ? 'user' : 'model',
+  }));
+  return {count: nodes.length, firstNode: nodes[0] || null, turns: countTurns(roles)};
+}
+
+function hasHistoryLoader(scroller) {
+  if (!scroller) return false;
+  try {
+    const parentScope = scroller.parentElement &&
+      scroller.parentElement !== document.body &&
+      scroller.parentElement !== document.documentElement
+      ? scroller.parentElement
+      : null;
+    const scope = closestSelector(scroller, 'chat-window-content, chat-window') || parentScope || scroller;
+    if (typeof scope.querySelectorAll === 'function') {
+      for (const el of scope.querySelectorAll(HISTORY_LOADER_SELECTOR)) {
+        if (!closestSelector(el, HISTORY_LOADER_IGNORE_ANCESTOR)) return true;
+      }
+      return false;
+    }
+    const hit = scope.querySelector?.(HISTORY_LOADER_SELECTOR);
+    return Boolean(hit && !closestSelector(hit, HISTORY_LOADER_IGNORE_ANCESTOR));
+  } catch {
+    return false;
+  }
+}
+
+async function waitForLoaderToClear(scroller, isCancelled, maxWaitMs = 2000) {
+  const startedAt = Date.now();
+  while (hasHistoryLoader(scroller)) {
+    if (isCancelled?.()) return true;
+    if (Date.now() - startedAt >= maxWaitMs) return false;
+    if (await sleepCancelable(60, isCancelled)) return true;
+  }
+  return Boolean(isCancelled?.());
+}
+
+function dispatchScroll(scroller) {
+  try {
+    const ev = typeof Event === 'function' ? new Event('scroll') : {type: 'scroll'};
+    scroller.dispatchEvent?.(ev);
+  } catch {}
+}
+
+function waitForScrollerGrowth(scroller, before, isCancelled, timeoutMs, maxLoaderWaitMs) {
+  return new Promise(resolve => {
+    let settled = false;
+    let mo = null;
+    let pollTimer = null;
+    let lastLoaderSeenAt = 0;
+    const startedAt = Date.now();
+    const finish = result => {
+      if (settled) return;
+      settled = true;
+      if (mo) {
+        try { mo.disconnect(); } catch {}
+        mo = null;
+      }
+      if (pollTimer) {
+        clearTimeout(pollTimer);
+        pendingTimers.delete(pollTimer);
+        pollTimer = null;
+      }
+      resolve(result);
+    };
+    const check = () => {
+      if (settled) return;
+      if (isCancelled?.()) return finish({grew: false, cancelled: true, timedOutWithLoader: false});
+      const cur = snapshotTurns(scroller);
+      if (cur.count > before.count || (cur.firstNode && cur.firstNode !== before.firstNode)) {
+        return finish({grew: true, cancelled: false, timedOutWithLoader: false});
+      }
+      const now = Date.now();
+      const loaderActive = hasHistoryLoader(scroller);
+      if (loaderActive) lastLoaderSeenAt = now;
+      const loaderGrace = loaderActive || (lastLoaderSeenAt > 0 && now - lastLoaderSeenAt < 450);
+      const limit = loaderGrace ? maxLoaderWaitMs : timeoutMs;
+      if (now - startedAt >= limit) {
+        return finish({grew: false, cancelled: false, timedOutWithLoader: loaderActive});
+      }
+      if (pollTimer !== null) return;
+      pollTimer = trackTimeout(() => {
+        pollTimer = null;
+        check();
+      }, 60);
+    };
+    if (typeof MutationObserver === 'function') {
+      try {
+        mo = new MutationObserver(check);
+        mo.observe(scroller, {childList: true, subtree: true});
+      } catch {}
+    }
+    check();
+  });
+}
+
+async function loadFullConversationHistory(scroller, opts = {}) {
+  if (!scroller || !(Number(scroller.scrollHeight) > 0)) {
+    return {pagesLoaded: 0, cancelled: false, timedOut: false};
+  }
+  const isCancelled = opts.isCancelled;
+  const onProgress = opts.onProgress;
+  const debounceWaitMs = opts.debounceWaitMs ?? 160;
+  const pageTimeoutMs = opts.pageTimeoutMs ?? 1500;
+  const retryTimeoutMs = opts.retryTimeoutMs ?? 900;
+  const maxLoaderWaitMs = opts.maxLoaderWaitMs ?? 12000;
+  const settleMs = opts.settleMs ?? 200;
+  const maxPages = opts.maxPages ?? 100;
+
+  const originalPath = location.pathname;
+  const origScrollTop = Number(scroller.scrollTop) || 0;
+  const origScrollHeight = Number(scroller.scrollHeight) || 0;
+  let pagesLoaded = 0;
+  let idleAttempts = 0;
+  let timedOut = false;
+
+  try {
+    for (let page = 0; page < maxPages; page++) {
+      if (isCancelled?.()) return {pagesLoaded, cancelled: true, timedOut: false};
+      if (await waitForLoaderToClear(scroller, isCancelled, 2000)) {
+        return {pagesLoaded, cancelled: true, timedOut: false};
+      }
+      const before = snapshotTurns(scroller);
+      scroller.scrollTop = 0;
+      dispatchScroll(scroller);
+
+      if (debounceWaitMs > 0 && (await sleepCancelable(debounceWaitMs, isCancelled))) {
+        return {pagesLoaded, cancelled: true, timedOut: false};
+      }
+
+      if (Number(scroller.scrollTop) > 0 && !hasHistoryLoader(scroller)) {
+        scroller.scrollTop = 0;
+        dispatchScroll(scroller);
+        if (debounceWaitMs > 0 && (await sleepCancelable(debounceWaitMs, isCancelled))) {
+          return {pagesLoaded, cancelled: true, timedOut: false};
+        }
+      }
+
+      const immediate = snapshotTurns(scroller);
+      let grew = immediate.count > before.count || (immediate.firstNode && immediate.firstNode !== before.firstNode);
+      let timedOutWithLoader = false;
+      if (!grew) {
+        const timeoutMs = idleAttempts === 0 ? pageTimeoutMs : retryTimeoutMs;
+        const waited = await waitForScrollerGrowth(scroller, before, isCancelled, timeoutMs, maxLoaderWaitMs);
+        if (waited.cancelled) return {pagesLoaded, cancelled: true, timedOut: false};
+        grew = waited.grew;
+        timedOutWithLoader = Boolean(waited.timedOutWithLoader);
+      }
+
+      if (grew) {
+        if (settleMs > 0 && (await sleepCancelable(settleMs, isCancelled))) {
+          return {pagesLoaded, cancelled: true, timedOut: false};
+        }
+        if (await waitForLoaderToClear(scroller, isCancelled, 2000)) {
+          return {pagesLoaded, cancelled: true, timedOut: false};
+        }
+        pagesLoaded++;
+        idleAttempts = 0;
+        timedOut = false;
+        const after = snapshotTurns(scroller);
+        onProgress?.({turns: after.turns, count: after.count, pagesLoaded});
+        continue;
+      }
+
+      if (timedOutWithLoader) {
+        timedOut = true;
+        break;
+      }
+
+      if (idleAttempts === 0) {
+        idleAttempts = 1;
+        scroller.scrollTop = Math.min(80, Math.floor((Number(scroller.scrollHeight) || 0) * 0.1));
+        dispatchScroll(scroller);
+        if (await sleepCancelable(120, isCancelled)) {
+          return {pagesLoaded, cancelled: true, timedOut: false};
+        }
+        continue;
+      }
+
+      break;
+    }
+    return {pagesLoaded, cancelled: false, timedOut};
+  } finally {
+    try {
+      const delta = (Number(scroller.scrollHeight) || 0) - origScrollHeight;
+      if (location.pathname === originalPath) {
+        scroller.scrollTop = Math.max(0, origScrollTop + Math.max(0, delta));
+      }
+    } catch {}
+  }
+}
 
 function clearToast() {
   if (toastTimer) {
@@ -1545,6 +1805,10 @@ function downloadFile(content, filename, mime) {
 }
 
 function closeModal() {
+  if (cancelHistoryLoad) {
+    cancelHistoryLoad();
+    cancelHistoryLoad = null;
+  }
   if (modalEl) {
     modalEl.remove();
     modalEl = null;
@@ -1609,9 +1873,9 @@ function openModal() {
   const root = document.body || document.documentElement;
   if (!root) return;
 
-  const data = collectConversation(document);
-  const hasMessages = data.messageCount > 0;
-  const thoughtCount = data.messages.filter(m => Boolean(m.thoughts)).length;
+  let data = collectConversation(document);
+  let hasMessages = data.messageCount > 0;
+  let thoughtCount = data.messages.filter(m => Boolean(m.thoughts)).length;
 
   const backdrop = document.createElement('div');
   backdrop.id = MODAL_ID;
@@ -1665,33 +1929,34 @@ function openModal() {
 
   const badges = document.createElement('div');
   badges.className = 'gdu-export-badges';
-  if (hasMessages) {
-    const addBadge = text => {
-      const b = document.createElement('span');
-      b.className = 'gdu-export-badge';
-      b.textContent = text;
-      badges.appendChild(b);
-    };
-    addBadge(tr('badge_turns', data.turnCount));
-    addBadge(tr('badge_messages', data.messageCount));
-    if (thoughtCount > 0) {
-      addBadge(tr('badge_thoughts', thoughtCount));
+  const renderBadges = () => {
+    while (badges.firstChild) badges.removeChild(badges.firstChild);
+    if (hasMessages) {
+      const addBadge = text => {
+        const b = document.createElement('span');
+        b.className = 'gdu-export-badge';
+        b.textContent = text;
+        badges.appendChild(b);
+      };
+      addBadge(tr('badge_turns', data.turnCount));
+      addBadge(tr('badge_messages', data.messageCount));
+      if (thoughtCount > 0) {
+        addBadge(tr('badge_thoughts', thoughtCount));
+      }
+    } else {
+      const emptyBadge = document.createElement('span');
+      emptyBadge.className = 'gdu-export-badge';
+      emptyBadge.textContent = tr('empty_notice');
+      badges.appendChild(emptyBadge);
     }
-  } else {
-    const emptyBadge = document.createElement('span');
-    emptyBadge.className = 'gdu-export-badge';
-    emptyBadge.textContent = tr('empty_notice');
-    badges.appendChild(emptyBadge);
-  }
+  };
+  renderBadges();
   summary.appendChild(badges);
 
-  const scroller = typeof document.querySelector === 'function' ? document.querySelector('infinite-scroller') : null;
-  if (hasMessages && scroller && Number(scroller.scrollTop) > 80) {
-    const hint = document.createElement('div');
-    hint.className = 'gdu-export-hint';
-    hint.textContent = tr('scroll_hint');
-    summary.appendChild(hint);
-  }
+  const historyStatusEl = document.createElement('div');
+  historyStatusEl.className = 'gdu-export-hint';
+  historyStatusEl.style.display = 'none';
+  summary.appendChild(historyStatusEl);
   body.appendChild(summary);
 
   // Format selector cards
@@ -1864,8 +2129,67 @@ function openModal() {
   backdrop.appendChild(dialog);
   syncFormatUi();
 
+  const refreshSummaryAndButtons = (nextData, isLoading) => {
+    data = nextData;
+    hasMessages = data.messageCount > 0;
+    thoughtCount = data.messages.filter(m => Boolean(m.thoughts)).length;
+    chatTitle.textContent = data.title;
+    chatTitle.title = data.title;
+    renderBadges();
+    const def = formatDefs.find(f => f.id === prefs.format) || formatDefs[0];
+    const fname = buildFilename(data.title, def.id);
+    filenameVal.textContent = fname;
+    filenameVal.title = fname;
+    copyBtn.disabled = !hasMessages || Boolean(isLoading);
+    exportBtn.disabled = !hasMessages || Boolean(isLoading);
+  };
+
   root.appendChild(backdrop);
   modalEl = backdrop;
+
+  const scroller = findChatHistoryScroller(document);
+  if (hasMessages && scroller && Number(scroller.scrollHeight) > 0) {
+    let cancelled = false;
+    cancelHistoryLoad = () => { cancelled = true; };
+    historyStatusEl.textContent = tr('loading_history', data.turnCount);
+    historyStatusEl.style.display = 'block';
+    copyBtn.disabled = true;
+    exportBtn.disabled = true;
+
+    const isCancelled = () => {
+      if (disposed || cancelled || modalEl !== backdrop) return true;
+      if (location.pathname === openedPathname) return false;
+      closeModal();
+      return true;
+    };
+    loadFullConversationHistory(scroller, {
+      isCancelled,
+      onProgress: p => {
+        if (!cancelled && modalEl === backdrop) {
+          historyStatusEl.textContent = tr('loading_history', p.turns);
+        }
+      },
+    }).then(res => {
+      if (isCancelled()) return;
+      cancelHistoryLoad = null;
+      const fullData = collectConversation(document);
+      refreshSummaryAndButtons(fullData, false);
+      if (res.timedOut) {
+        historyStatusEl.textContent = tr('scroll_hint');
+        historyStatusEl.style.display = 'block';
+      } else if (res.pagesLoaded > 0) {
+        historyStatusEl.textContent = tr('history_loaded', fullData.turnCount);
+        historyStatusEl.style.display = 'block';
+      } else {
+        historyStatusEl.style.display = 'none';
+      }
+    }).catch(() => {
+      if (isCancelled()) return;
+      cancelHistoryLoad = null;
+      refreshSummaryAndButtons(collectConversation(document), false);
+      historyStatusEl.style.display = 'none';
+    });
+  }
 }
 
 function closeNativeConversationMenu(menu) {
@@ -1881,8 +2205,10 @@ function closeNativeConversationMenu(menu) {
 
   try {
     const iconHost = typeof menu.closest === 'function' ? menu.closest('conversation-actions-icon') : null;
-    const triggerBtn = iconHost && typeof iconHost.querySelector === 'function' ? iconHost.querySelector('button') : null;
-    if (triggerBtn && typeof triggerBtn.click === 'function') {
+    const triggerBtn = iconHost && typeof iconHost.querySelector === 'function'
+      ? iconHost.querySelector('button:not([role="menuitem"])')
+      : null;
+    if (triggerBtn && triggerBtn !== menu && !menu.contains?.(triggerBtn) && typeof triggerBtn.click === 'function') {
       triggerBtn.click();
     }
   } catch {}
@@ -1990,6 +2316,16 @@ geminiUserscript.log('mounted conversation export menu integration');
 
 return () => {
   disposed = true;
+  if (cancelHistoryLoad) {
+    cancelHistoryLoad();
+    cancelHistoryLoad = null;
+  }
+  // Wake cancelled history waits so their observers disconnect and scroll is restored.
+  for (const [t, wake] of pendingTimers) {
+    clearTimeout(t);
+    wake();
+  }
+  pendingTimers.clear();
   if (menuInjectTimer) {
     clearTimeout(menuInjectTimer);
     menuInjectTimer = null;

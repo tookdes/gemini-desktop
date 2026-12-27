@@ -520,6 +520,15 @@ const NEGATIVE_SUBSTRING_REGEX =
 const DESTRUCTIVE_CONTEXT_REGEX =
   /(删除此对话|删除对话|删除聊天|删除活动记录|永久删除|确定要删除|移除扩展|断开连接|退出账号|举报内容|撤销权限|delete this chat|delete chat|delete conversation|delete activity|permanently delete|are you sure you want to delete|remove extension|unlink|revoke access)/i;
 
+const REMOTE_COMPUTER_CARD_REGEX =
+  /(remote\s+computer|cloud\s+computer|remote\s+sandbox|cloud\s+sandbox|远程计算机|远程电脑|远端计算机|远端电脑|远程沙箱|云端计算机|云端电脑|云端容器|云端沙箱|遠端電腦|遠端計算機|遠端沙箱|雲端電腦|雲端計算機|雲端容器|雲端沙箱|\/working_dir\/c_[a-z0-9]+)/i;
+
+const REMOTE_COMPUTER_PROMPT_REGEX =
+  /(let\s+gemini\s+run\b[^.?!\n]{0,60}remote\s+computer|run\s+this\s+task\s+on\s+a\s+remote\s+computer|remote\s+computer\s+(?:with|has)\s+network\s+access|use\s+a\s+remote\s+computer|在(?:具有网络访问权限的)?远程(?:计算机|电脑)上运行|远程(?:计算机|电脑)具有网络访问权限|使用远程(?:计算机|电脑)|在(?:具有網路存取權限的)?遠端(?:電腦|計算機)上(?:執行|運行)|遠端(?:電腦|計算機)具有網路存取權限|使用遠端(?:電腦|計算機))/i;
+
+const PROMPT_CARD_SELECTOR =
+  'mat-card, .mat-mdc-card, [class*="confirm"], [class*="permission"], [class*="approval"], [class*="consent"]';
+
 const EXCLUDED_CONTAINER_SELECTOR = [
   '[id^="gdu-"]',
   'mat-sidenav',
@@ -617,6 +626,7 @@ let flashTimer = null;
 let observer = null;
 const pendingTimers = new Set();
 const clickedElements = new WeakMap();
+const loggedBlockedElements = new WeakSet();
 const shadowHosts = new Set();
 let shadowHostsInitialized = false;
 
@@ -837,7 +847,79 @@ function scoreButton(rawLabel) {
   return 0;
 }
 
-function isSafeContext(btn, score) {
+function getParentDeep(el) {
+  if (!el) return null;
+  if (el.parentElement) return el.parentElement;
+  const root = typeof el.getRootNode === 'function' ? el.getRootNode() : null;
+  return root && root.host ? root.host : null;
+}
+
+function isStrictlyInsideDeep(el, ancestor) {
+  if (!el || !ancestor) return false;
+  let cur = getParentDeep(el);
+  while (cur && cur !== document && cur !== window) {
+    if (cur === ancestor) return true;
+    cur = getParentDeep(cur);
+  }
+  return false;
+}
+
+function getNonButtonTextLength(container) {
+  if (!container) return 0;
+  const totalLen = String(container.textContent || '').replace(/\s+/g, ' ').trim().length;
+  if (totalLen === 0) return 0;
+  let btnLen = 0;
+  if (typeof container.querySelectorAll === 'function') {
+    const btns = container.querySelectorAll(BUTTON_SELECTOR);
+    for (let i = 0; i < btns.length; i++) {
+      btnLen += String(btns[i].textContent || '').replace(/\s+/g, ' ').trim().length;
+    }
+  }
+  return Math.max(0, totalLen - btnLen);
+}
+
+function isRemoteComputerContext(btn, dialog, inMainOrChat) {
+  if (dialog) {
+    return REMOTE_COMPUTER_CARD_REGEX.test(String(dialog.textContent || '').replace(/\s+/g, ' '));
+  }
+
+  const responseBoundary = closestDeep(btn, 'model-response, [data-message-id]');
+  const stopAt = responseBoundary || inMainOrChat;
+  let cur = getParentDeep(btn);
+  for (let depth = 0; depth < 6 && cur && cur !== stopAt && cur !== inMainOrChat && cur !== document.body; depth++) {
+    const nonBtnLen = getNonButtonTextLength(cur);
+    if (nonBtnLen > 0) {
+      if (REMOTE_COMPUTER_CARD_REGEX.test(String(cur.textContent || '').replace(/\s+/g, ' '))) {
+        return true;
+      }
+      if (nonBtnLen >= 12) break;
+    }
+    cur = getParentDeep(cur);
+  }
+
+  const semanticCard = closestDeep(btn, PROMPT_CARD_SELECTOR);
+  if (semanticCard && semanticCard !== stopAt && isStrictlyInsideDeep(semanticCard, stopAt)) {
+    if (REMOTE_COMPUTER_CARD_REGEX.test(String(semanticCard.textContent || '').replace(/\s+/g, ' '))) {
+      return true;
+    }
+  }
+
+  if (responseBoundary) {
+    let respText = String(responseBoundary.textContent || '').replace(/\s+/g, ' ');
+    if (respText.length > 8000) respText = respText.slice(-8000);
+    if (REMOTE_COMPUTER_PROMPT_REGEX.test(respText)) return true;
+  }
+
+  return false;
+}
+
+function logSkippedRemoteComputer(btn, label) {
+  if (loggedBlockedElements.has(btn)) return;
+  loggedBlockedElements.add(btn);
+  geminiUserscript.log(`skipped remote computer prompt: "${label}"`);
+}
+
+function isSafeContext(btn, score, label) {
   if (closestDeep(btn, EXCLUDED_CONTAINER_SELECTOR)) return false;
 
   const path = window.location?.pathname || '';
@@ -856,6 +938,10 @@ function isSafeContext(btn, score) {
   if (dialog) {
     const dialogText = String(dialog.textContent || '').replace(/\s+/g, ' ');
     if (DESTRUCTIVE_CONTEXT_REGEX.test(dialogText)) return false;
+    if (isRemoteComputerContext(btn, dialog, null)) {
+      logSkippedRemoteComputer(btn, label);
+      return false;
+    }
     if (score < 70 && typeof dialog.querySelector === 'function') {
       const editableInput = dialog.querySelector(
         'input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"]), textarea, [contenteditable="true"]'
@@ -867,6 +953,11 @@ function isSafeContext(btn, score) {
 
   const inMainOrChat = closestDeep(btn, 'main, chat-window, .chat-container, model-response, [role="main"]');
   if (!inMainOrChat) return false;
+
+  if (isRemoteComputerContext(btn, null, inMainOrChat)) {
+    logSkippedRemoteComputer(btn, label);
+    return false;
+  }
 
   if (score < 70) {
     const card = closestDeep(btn, 'model-response, [data-message-id], mat-card, .mat-mdc-card') || btn.parentElement;
@@ -899,7 +990,7 @@ function triggerHumanClick(btn, label) {
     const currentLabel = extractCleanLabel(btn);
     if (!currentLabel || currentLabel !== label) return;
     const currentScore = scoreButton(currentLabel);
-    if (currentScore <= 0 || !isSafeContext(btn, currentScore)) return;
+    if (currentScore <= 0 || !isSafeContext(btn, currentScore, currentLabel)) return;
     try {
       const eventInit = {bubbles: true, cancelable: true, view: window};
       if (typeof btn.dispatchEvent === 'function') {
@@ -944,7 +1035,7 @@ function scanAndAllow() {
     if (!isButtonCandidate(btn)) continue;
     const label = extractCleanLabel(btn);
     const score = scoreButton(label);
-    if (score <= 0 || !isSafeContext(btn, score) || !isClickable(btn)) continue;
+    if (score <= 0 || !isSafeContext(btn, score, label) || !isClickable(btn)) continue;
 
     const group = getActionGroupContainer(btn);
     const existing = bestByGroup.get(group);
@@ -974,7 +1065,13 @@ try {
     rawConfirm = window.confirm;
     wrappedConfirm = function (message) {
       const msgText = String(message || '');
-      if (!disposed && config.enabled && config.autoNativeConfirm && !DESTRUCTIVE_CONTEXT_REGEX.test(msgText)) {
+      if (
+        !disposed &&
+        config.enabled &&
+        config.autoNativeConfirm &&
+        !DESTRUCTIVE_CONTEXT_REGEX.test(msgText) &&
+        !REMOTE_COMPUTER_CARD_REGEX.test(msgText)
+      ) {
         geminiUserscript.log('auto-accepted window.confirm:', msgText);
         recordAutoClick('window.confirm');
         return true;
