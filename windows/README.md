@@ -1,13 +1,13 @@
 # Gemini Enhanced · Windows x64 便携增强版
 
-基于 Google Gemini Windows 客户端（支持 Prod 1.27.4 与 Teamfood 1.28.5 基线）的本地非官方构建，使用 Electron 45.6.1 与本项目自带的 Windows 本地任务连接器（`EnhancedTasks.exe`）。不是 Google 官方发行版，不会自动更新，不覆盖官方程序，也不需要运行安装器。请勿单独复制可执行文件或将包含 Google 专有资源的整个目录公开再分发。
+基于 Google Gemini Windows 客户端（支持 Prod 1.27.4 与 Teamfood 1.30.3 基线）的本地非官方构建，使用 Electron 45.6.1 与本项目自带的 Windows 本地任务连接器（`EnhancedTasks.exe`）。不是 Google 官方发行版，不会自动更新，不覆盖官方程序，也不需要运行安装器。请勿单独复制可执行文件或将包含 Google 专有资源的整个目录公开再分发。
 
 ## 第一次运行
 
 1. 退出其他 Gemini 客户端。完整解压后双击 `Start Gemini.cmd`（或直接运行 `Gemini Enhanced.exe`）。若登录提示超时，改用 `Start Gemini - Proxy.cmd`，它只在本次启动时沿用 Windows 已启用的本机回环代理（支持 `127.0.0.1:port` 及 `http=...;https=...` 多协议格式）。右上角提供 **Tasks**、**脚本** 两个入口。
 2. 关闭设置，在桌面登录页通过系统浏览器完成 Google 授权。登录后会**自动**授权并注册设备，已连接文件夹按账号持久保存，重启后自动恢复。若手动点击「断开本次连接」，本次会话不会再自动重连，直到你再次点击「启用文件任务」。
 3. 点击 **添加文件夹**，选择一个要交给任务访问的本地目录。等到提示「Google 已注册」后，即可在对话中使用本机任务工具。
-4. 关闭窗口会留在系统托盘，要完全结束请选择托盘菜单中的「退出」。
+4. 默认关闭主窗口会留在系统托盘。勾选托盘菜单的「关闭主窗口时退出」可改为直接退出，设置会保留。也可随时选择「退出」。
 
 ## 支持的本地任务能力与安全边界
 
@@ -23,7 +23,8 @@
 ## 性能优化与流式渲染兼容
 
 - **长对话离屏渲染加速（`userscripts/perf-long-chat.js`）**：纯 CSS 规则对倒数第 2 轮之前的历史对话容器应用 `content-visibility: auto`，通过 `:has()` 严格避开最近两轮，缓解长对话滚动和输入卡顿。
-- **回复生成感知的防冻帧节流（`windows/throttle.cjs` + `windows/windows.cjs`）**：与官方 `turn_lifecycle`（`start`/`complete`）联动。回复生成期间及结束后 2 秒缓冲期内完全关闭后台节流与失焦降帧；失焦时仅暂停装饰性加载圈/骨架屏动画，不全局暂停正文渐显动画；仅在窗口隐藏/最小化且空闲时启用 Chromium 后台节流。可通过环境变量 `GEMINI_DISABLE_BLUR_THROTTLE=1` 彻底关闭失焦降帧。
+- **回复显示与后台节流**：不再改写网页动画帧或暂停失焦页面的 CSS 动画，避免干扰回复渲染。只有窗口隐藏或最小化且空闲时才启用 Chromium 原生后台节流；生成期间及结束后 2 秒保持正常刷新。
+- **Tasks 重连**：已成功握手且本次连接尝试已满 5 秒的长流正常关闭或发生特定瞬断时立即重连；鉴权失败和短连接仍按原策略退避。
 - **轻量后台运行**：登录/授权检测采用自适应退避，设置页隐藏时自动停表，启动时禁用未使用的 `MediaRouter`、`OptimizationHints`、`Translate` 组件并限制磁盘缓存上限为 100 MiB。
 
 ## 脚本与恢复
@@ -32,7 +33,9 @@
 - 首次启动默认开启「全宽聊天」、「导出对话」、「隐藏推荐开场白与 Chat 模式」、「长对话渲染加速」和「切换对话自动滚到底部」。升级时保留已有选择。
 - **多选会话并批量删除**（默认关闭）：在脚本页开启后，点侧边栏「多选会话」，点标题勾选或取消，按住 `Shift` 可连续选择。「全选已加载」不包含未加载的历史记录。点「删除已选」并核对标题，确认后脚本会逐条点击 Gemini 的删除菜单和确认按钮。删除不可恢复，「停止」不能撤回已提交的删除。
 - **默认使用任务模式**（默认关闭）：按 `Ctrl+Shift+U` 在脚本页开启，或在右键菜单「Gemini 脚本增强」中勾选。仅在主窗口或 Mini Chat 的空白新对话中尝试一次；已有对话、草稿、附件、生成中或无法安全识别按钮时跳过。仍可手动切回对话模式，与自动允许操作无关。
-- **自动允许全部操作** 默认关闭，可在脚本页手动开启或按 `Ctrl+Alt+Y` 切换。它会自动批准符合规则的网页操作，存在实际副作用，仅在信任当前任务时开启。
+- **导出对话**：导出前尝试加载更早的聊天记录。加载期间切换会话会中止操作。
+- **语音结束后自动聚焦输入框**（默认关闭）：支持主窗口和 Mini Chat，只聚焦，不自动发送。
+- **自动允许全部操作** 默认关闭，可在脚本页手动开启或按 `Ctrl+Alt+Y` 切换。跳过识别出的远程计算机和云端沙箱授权；其他符合规则的网页操作仍可能被自动批准，仅在信任当前任务时开启。
 - 异常时请先从托盘退出，再运行 `Safe Mode.cmd`，在脚本页禁用问题脚本后正常重启。
 - Electron 会话和增强设置在 `%APPDATA%\Gemini Enhanced`。本应用不会接管官方更新器、开机自启或后台快捷键程序。
 
@@ -41,9 +44,10 @@
 在仓库根目录运行：
 
 - 构建正式版（Prod 1.27.4）：`python -B windows/build.py`
-- 构建 Teamfood 版（Teamfood 1.28.5，必要时自动调用 `windows/fetch_teamfood.py`）：`python -B windows/build.py --teamfood`
+- 构建 Teamfood 版（Teamfood 1.30.3，必要时自动调用 `windows/fetch_teamfood.py`）：`python -B windows/build.py --teamfood`
 - 仅构建并测试 Go 连接器：`python -B windows/connector_build.py`
 - 运行单元测试：`node --test windows/*.test.cjs gemini-desktop-bin/*.test.cjs`、`python -B -m unittest discover -s windows`。可选的滚动布局测试需要 Playwright 和 Chromium。
+- 构建会把应用图标写入主程序，并逐个尺寸回读校验。可将包含 256×256 PNG 的多尺寸图标放在 `windows/gemini.ico`（本地文件，不随 Git 分发），同时覆盖窗口和托盘图标。未提供时使用对应渠道自带的图标。
 - 运行界面冒烟测试：`python -B windows/smoke.py`
 
 环境要求：Windows x64、Python 3.11+、Node 22+、Go 1.26+。

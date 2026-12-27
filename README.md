@@ -6,8 +6,8 @@
 
 ## Windows x64 便携增强版
 
-- **特性**：支持官方 Prod `1.27.4` 与 Teamfood `1.28.5` 双基线，内置 Windows 本地 Tasks 连接器（`EnhancedTasks.exe`，含文件读写/搜索/多模态附件、Job Object 命令/Python 执行、本地与 Antigravity MCP、CDP 浏览器工具、Google Drive 读写及安全路径边界）、用户脚本管理（新增 [`userscripts/hide-suggestions.js`](userscripts/hide-suggestions.js) 与 [`userscripts/perf-long-chat.js`](userscripts/perf-long-chat.js)）以及生成状态感知的防冻帧与性能优化。
-- **可选脚本**：按 `Ctrl+Shift+U` 开启[多选会话并批量删除](userscripts/batch-delete-chats.js)或[默认使用任务模式](userscripts/default-tasks-mode.js)。两项默认关闭。
+- **特性**：支持官方 Prod `1.27.4` 与 Teamfood `1.30.3` 双基线，内置 Windows 本地 Tasks 连接器（`EnhancedTasks.exe`，含文件读写/搜索/多模态附件、Job Object 命令/Python 执行、本地与 Antigravity MCP、CDP 浏览器工具、Google Drive 读写及安全路径边界）、用户脚本管理（新增 [`userscripts/hide-suggestions.js`](userscripts/hide-suggestions.js) 与 [`userscripts/perf-long-chat.js`](userscripts/perf-long-chat.js)）以及生成状态感知的防冻帧与性能优化。
+- **可选脚本**：按 `Ctrl+Shift+U` 开启[多选会话并批量删除](userscripts/batch-delete-chats.js)、[默认使用任务模式](userscripts/default-tasks-mode.js)或[语音结束后自动聚焦输入框](userscripts/focus-input-after-voice.js)。三项默认关闭。
 - **快速构建**：在 Windows 仓库根目录运行 `python -B windows/build.py --teamfood`（或 `python -B windows/build.py`），产物输出到 `dist/GeminiEnhanced/`。完整使用说明、能力开关与测试命令见 [`windows/README.md`](windows/README.md)。
 
 ## Linux 安装（原版）

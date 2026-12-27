@@ -18,11 +18,17 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
+if __package__:
+    from .app_icon import apply_icons
+else:
+    from app_icon import apply_icons
+
 ROOT = Path(__file__).resolve().parents[1]
 WIN = ROOT / 'windows'
 OUT = ROOT / 'dist' / 'GeminiEnhanced'
 UPSTREAM_PROD = ROOT / '.tmp' / 'windows' / '1.27.4'
-UPSTREAM_TEAMFOOD = Path(os.environ.get('GEMINI_BUILD_CACHE', ROOT / '.tmp' / 'windows')) / '1.28.5'
+BUILD_CACHE = Path(os.environ.get('GEMINI_BUILD_CACHE', ROOT / '.tmp' / 'windows'))
+UPSTREAM_TEAMFOOD = BUILD_CACHE / '1.30.3'
 APP = OUT / 'resources' / 'app'
 GOOGLE = ('https://dl.google.com/release2/Google%20DeepMind/i33wzgastro4fkxl34gfxj4rc4_1.27.4/GeminiSetup-1.27.4_uncompressed.exe', 415357632, '45ab8e3efe46777b41c5e97f817599669fa4a7a9dbf98ffe46c37c906023c77f')
 ELECTRON = ('https://github.com/electron/electron/releases/download/v45.6.1/electron-v45.6.1-win32-x64.zip', 158652403, 'e7677a96d51a3c6f4eb6b3d9fc68600f50720e31b9d9ce2f5afab1bbe091348d')
@@ -248,7 +254,11 @@ def prepare(teamfood_build=False):
             extras[name] = WIN / name
         for name, source in extras.items():
             shutil.copyfile(source, stage_root / name)
-        _publish(stage_root, backup_root, [APP, OUT / stage_exe.name, *(OUT / name for name in extras)])
+        # Branding must also run when reusing a cached Electron runtime.
+        runtime = OUT / 'Gemini Enhanced.exe'
+        shutil.copyfile(runtime, stage_root / runtime.name)
+        apply_icons(stage_root)
+        _publish(stage_root, backup_root, [APP, runtime, OUT / stage_exe.name, *(OUT / name for name in extras)])
         published = True
     finally:
         shutil.rmtree(stage_root, ignore_errors=True)

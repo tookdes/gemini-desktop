@@ -9,6 +9,7 @@ packaging/arch/dist/
 packaging/arch/pkg/
 packaging/arch/src/
 /dist/
+/windows/gemini.ico
 gemini-desktop-bin/gemini-desktop-linux/
 gemini-desktop-bin/src/
 gemini-desktop-bin/pkg/

@@ -25,7 +25,9 @@ class PublicationTests(unittest.TestCase):
         self.stage = self.out / '.build-staging'
         self.extras = ('GEMINI_BUILD_INFO.txt', 'LICENSE.google', 'Start Gemini.cmd',
                        'Start Gemini - Proxy.cmd', 'README.md', 'Safe Mode.cmd')
-        self.outputs = [self.app, self.exe, *(self.out / name for name in self.extras)]
+        self.runtime = self.out / 'Gemini Enhanced.exe'
+        self.outputs = [self.app, self.exe, *(self.out / name for name in self.extras), self.runtime]
+        self.icons = self.enterContext(patch.object(build, 'apply_icons'))
         self.enterContext(patch.multiple(build, OUT=self.out, APP=self.app,
                                          UPSTREAM_PROD=root / 'prod', UPSTREAM_TEAMFOOD=root / 'teamfood'))
         for upstream in (build.UPSTREAM_PROD, build.UPSTREAM_TEAMFOOD):
@@ -67,7 +69,7 @@ class PublicationTests(unittest.TestCase):
         self.app.mkdir(parents=True)
         (self.app / 'previous').write_text('last working app')
         build.electron()
-        for dest in self.outputs[1:]:
+        for dest in self.outputs[1:-1]:
             dest.write_text('previous ' + dest.name)
 
     def files(self):
@@ -88,6 +90,28 @@ class PublicationTests(unittest.TestCase):
                     self.assertFalse(self.backup.exists() or self.stage.exists())
             shutil.rmtree(self.out)
         self.assertEqual(self.download.call_count, 2)
+
+    def test_icon_applied_on_clean_and_cached_runtime(self):
+        def brand(root):
+            self.assertEqual(root, self.stage)
+            exe = root / self.runtime.name
+            self.assertTrue(exe.exists())
+            exe.write_bytes(b'branded')
+        self.icons.side_effect = brand
+        for teamfood in (True, False):
+            build.prepare(teamfood)
+            self.assertEqual(self.runtime.read_bytes(), b'branded')
+            self.runtime.write_bytes(b'electron')
+        self.assertEqual(self.icons.call_count, 2)
+        self.assertEqual(self.download.call_count, 1)
+
+    def test_icon_failure_preserves_previous_build(self):
+        self.seed_previous_build()
+        before = self.files()
+        self.icons.side_effect = ValueError('Invalid icon')
+        with self.assertRaisesRegex(ValueError, 'Invalid icon'):
+            build.prepare(True)
+        self.assertEqual(self.files(), before)
 
     def test_interrupted_electron_extraction_retries_without_partial_runtime(self):
         copy = shutil.copyfileobj

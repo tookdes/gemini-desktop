@@ -57,6 +57,7 @@ async function run(){
   await image('scripts');
   result.config=JSON.parse(fs.readFileSync(path.join(profile,'Gemini Enhanced','gemini-userscripts','userscripts.json'),'utf8')).enabledBuiltins;
   if (result.config.includes('default-tasks-mode.js')) throw Error('Default Tasks must be opt-in');
+  if (result.config.includes('focus-input-after-voice.js')) throw Error('Voice focus must be opt-in');
   if (result.config.includes('batch-delete-chats.js')) throw Error('Batch delete must be opt-in');
   result.taskMode = await require('./task-mode.smoke.cjs')();
   save();
