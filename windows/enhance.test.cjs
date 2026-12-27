@@ -10,7 +10,6 @@ const path = require('node:path');
 const vm = require('node:vm');
 
 const enhance = require('./enhance.cjs');
-const throttle = require('./throttle.cjs');
 
 const LINUX_PATH = path.join(__dirname, '..', 'gemini-desktop-bin', 'linux-userscripts.cjs');
 const SILENT = {log() {}, warn() {}, error() {}};
@@ -18,6 +17,7 @@ const SILENT = {log() {}, warn() {}, error() {}};
 const BUILTIN_FILES = {
   'wide-chat.js': '// @name Full-Width Chat\n// @name:zh-CN 聊天界面全宽显示\nconsole.log("wide");\n',
   'export-chat.js': '// @name Export Conversation\n// @name:zh-CN 导出对话\nconsole.log("export");\n',
+  'focus-input-after-voice.js': '// @name Focus Input After Voice\n// @target all\n',
   'default-tasks-mode.js': '// @name Default to Tasks Mode\n// @target all\n',
   'batch-delete-chats.js': '// @name Multi-select Conversations\n// @name:zh-CN 多选会话并批量删除\n// @target main\n',
   'auto-allow-actions.js': '// @name Auto Allow Actions\n// @name:zh-CN 自动允许全部操作\nconsole.log("auto");\n',
@@ -187,6 +187,7 @@ test('buildContextMenuItems returns a Chinese submenu reflecting builtin state',
   assert.equal(byFile.get('export-chat.js'), true);
   assert.equal(byFile.get('auto-allow-actions.js'), false);
   assert.equal(byFile.get('default-tasks-mode.js'), false);
+  assert.equal(byFile.get('focus-input-after-voice.js'), false);
   assert.equal(byFile.get('batch-delete-chats.js'), false);
 
   const reloads = [];
@@ -404,147 +405,63 @@ test('session safe mode pauses and restores all scripts', async t => {
 });
 
 // ---------------------------------------------------------------------------
-// render throttle (ported from linux.cjs)
+// Native background throttling and tray behavior
 // ---------------------------------------------------------------------------
 
-function createFakePageContext() {
-  const docListeners = new Map();
-  const appended = [];
-  const classSet = new Set();
-  const rootEl = {
-    classList: {
-      toggle(cls, force) {
-        if (force === undefined) {
-          if (classSet.has(cls)) classSet.delete(cls);
-          else classSet.add(cls);
-          return classSet.has(cls);
-        }
-        if (force) classSet.add(cls);
-        else classSet.delete(cls);
-        return Boolean(force);
-      },
-      contains: cls => classSet.has(cls),
-    },
+function windowFixture() {
+  const win = new EventEmitter();
+  let hidden = false, items, timer;
+  const calls = [], commands = [], writes = [];
+  const wc = {setBackgroundThrottling: value => calls.push(value)};
+  win.contentView = {children: [{webContents: wc}]};
+  win.isVisible = () => !hidden;
+  const app = Object.assign(new EventEmitter(), {getPath: () => '.'});
+  const electron = {
+    app, Tray: class extends EventEmitter { setToolTip() {} setContextMenu(menu) { items = menu; } },
+    nativeImage: {createFromPath: () => ({resize() {}})}, Menu: {buildFromTemplate: menu => menu},
   };
-  const document = {
-    hidden: false,
-    documentElement: rootEl,
-    head: {appendChild: node => { appended.push(node); return node; }},
-    getElementById: id => appended.find(n => n.id === id) || null,
-    createElement: tag => ({tagName: tag.toUpperCase(), id: '', textContent: ''}),
-    addEventListener(type, fn) {
-      if (!docListeners.has(type)) docListeners.set(type, new Set());
-      docListeners.get(type).add(fn);
+  const main = vm.createContext({
+    module: {exports: {}}, __dirname, setImmediate, console, process: {argv: []},
+    setTimeout(fn, ms) { if (ms === 2000) timer = fn; return {}; }, clearTimeout() {},
+    require(name) {
+      if (name === 'electron') return electron;
+      if (name === 'node:fs') return {writeFileSync: f => writes.push(f), rmSync: f => writes.push(f)};
+      return require(name);
     },
-    dispatchVisibilityChange(hidden) {
-      document.hidden = Boolean(hidden);
-      for (const fn of docListeners.get('visibilitychange') || []) fn();
-    },
-  };
-  let nativeSeq = 0;
-  const nativeCallbacks = new Map();
-  const win = {
-    setTimeout,
-    clearTimeout,
-    console: SILENT,
-    performance: {now: () => Date.now()},
-    document,
-    requestAnimationFrame(cb) {
-      const id = ++nativeSeq;
-      nativeCallbacks.set(id, cb);
-      return id;
-    },
-    cancelAnimationFrame(id) {
-      nativeCallbacks.delete(id);
-    },
-  };
-  win.window = win;
-  const ctx = vm.createContext(win);
-  const flushNative = (ts = 100) => {
-    const batch = Array.from(nativeCallbacks.entries());
-    nativeCallbacks.clear();
-    for (const [, cb] of batch) cb(ts);
-    return batch.length;
-  };
-  return {win, ctx, document, appended, nativeCallbacks, flushNative};
+  });
+  vm.runInContext(fs.readFileSync(path.join(__dirname, 'windows.cjs'), 'utf8'), main);
+  const {ready, turn} = main.module.exports;
+  ready({mainWindow: () => win, chat: () => null, command: ({cmd}) => commands.push(cmd)});
+  return {win, calls, turn, commands, writes, closeOption: items.find(i => i.type === 'checkbox'),
+    finish: () => timer(), hide() { hidden = true; win.emit('hide'); },
+    restore() { hidden = false; win.emit('restore'); }};
 }
 
-test('throttle bootstrap is idempotent, passes focused frames, throttles unfocused frames', async t => {
-  const {win, ctx, document: doc, appended, nativeCallbacks, flushNative} = createFakePageContext();
-  const bootstrap = throttle.buildRenderThrottleBootstrap(40);
-  vm.runInContext(bootstrap, ctx);
-  vm.runInContext(bootstrap, ctx);
-  assert.equal(appended.length, 1);
-  assert.match(appended[0].textContent, /animation-play-state:\s*paused !important/);
-
-  const ctrl = win.__geminiLinuxRenderThrottle;
-  assert.equal(ctrl.isUnfocused(), false);
-
-  let calls = [];
-  win.requestAnimationFrame(ts => calls.push(['focused', ts]));
-  flushNative(10);
-  assert.deepEqual(calls, [['focused', 10]]);
-
-  ctrl.setUnfocused(true);
-  assert.equal(doc.documentElement.classList.contains('gemini-linux-unfocused'), true);
-  calls = [];
-  win.requestAnimationFrame(ts => calls.push(['queued', ts]));
-  assert.equal(nativeCallbacks.size, 0, 'unfocused rAF is queued behind the interval');
-  await new Promise(r => setTimeout(r, 70));
-  assert.equal(nativeCallbacks.size, 1);
-  flushNative(55);
-  assert.deepEqual(calls, [['queued', 55]]);
-
-  // Focus flushes queued work immediately.
-  calls = [];
-  win.requestAnimationFrame(ts => calls.push(['resume', ts]));
-  ctrl.setUnfocused(false);
-  assert.equal(nativeCallbacks.size, 1);
-  flushNative(77);
-  assert.deepEqual(calls, [['resume', 77]]);
+test('blur leaves animation frames alone; only hidden idle views throttle', () => {
+  const f = windowFixture();
+  assert.equal(f.win.listenerCount('blur'), 0);
+  f.win.emit('blur');
+  f.hide();
+  f.turn(true, 'start');
+  f.turn(true, 'complete');
+  assert.equal(f.calls.at(-1), false);
+  f.finish();
+  f.restore();
+  assert.deepEqual(f.calls, [false, true, false, true, false]);
 });
 
-test('canceling an old queued frame cannot cancel the next focused reply', () => {
-  const {win, ctx, flushNative} = createFakePageContext();
-  vm.runInContext(throttle.buildRenderThrottleBootstrap(), ctx);
-  const ctrl = win.__geminiLinuxRenderThrottle;
-  ctrl.setUnfocused(true);
-  win.requestAnimationFrame(() => {});
-  const old = win.requestAnimationFrame(() => {});
-  ctrl.setUnfocused(false);
-  flushNative(); // Two queued callbacks shared one native frame.
-
-  let painted = false;
-  win.requestAnimationFrame(() => { painted = true; });
-  win.cancelAnimationFrame(old);
-  flushNative();
-  assert.equal(painted, true);
-});
-
-test('repeat cancellation cannot strand the shared flush on focus', () => {
-  const {win, ctx, flushNative} = createFakePageContext();
-  vm.runInContext(throttle.buildRenderThrottleBootstrap(), ctx);
-  const ctrl = win.__geminiLinuxRenderThrottle;
-  const calls = [];
-  ctrl.setUnfocused(true);
-  const canceled = win.requestAnimationFrame(() => calls.push('canceled'));
-  win.requestAnimationFrame(() => calls.push('reply'));
-  win.cancelAnimationFrame(canceled);
-  ctrl.setUnfocused(false);
-  win.cancelAnimationFrame(canceled);
-  flushNative();
-  assert.deepEqual(calls, ['reply']);
-});
-
-test('frames requested before injection remain independently cancelable', () => {
-  const {win, ctx, flushNative} = createFakePageContext();
-  const calls = [];
-  const before = win.requestAnimationFrame(() => calls.push('before'));
-  vm.runInContext(throttle.buildRenderThrottleBootstrap(), ctx);
-  win.requestAnimationFrame(() => calls.push('after'));
-  win.cancelAnimationFrame(before);
-  flushNative();
-  assert.deepEqual(calls, ['after']);
+test('close defaults to tray; opt-in exits once, even with repeated close events', async () => {
+  const f = windowFixture();
+  assert.equal(f.closeOption.checked, false);
+  f.win.emit('close');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(f.commands, []);
+  f.closeOption.click({checked: true});
+  assert.equal(path.basename(f.writes[0]), 'quit-on-close');
+  f.win.emit('close');
+  f.win.emit('close');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(f.commands, ['QUIT']);
 });
 
 test('completion checks the latest reply only and stores no chat content', async () => {
@@ -566,7 +483,7 @@ test('completion checks the latest reply only and stores no chat content', async
     },
   };
   const main = vm.createContext({
-    module: {exports: {}}, hostStub: {chat: () => wc}, throttle,
+    module: {exports: {}}, hostStub: {chat: () => wc},
     setTimeout(fn) { timers.add(fn); return fn; },
     clearTimeout(fn) { timers.delete(fn); },
     require(name) {
@@ -576,7 +493,8 @@ test('completion checks the latest reply only and stores no chat content', async
     },
   });
   vm.runInContext(fs.readFileSync(path.join(__dirname, 'windows.cjs'), 'utf8'), main);
-  vm.runInContext('host = hostStub; manager = {throttle, isSafeMode: () => false}', main);
+  main.managerStub = {...require(LINUX_PATH), isSafeMode: () => false};
+  vm.runInContext('host = hostStub; manager = managerStub', main);
   const {turn} = main.module.exports;
   const finish = async () => {
     assert.equal(timers.size, 1);
@@ -602,41 +520,13 @@ test('completion checks the latest reply only and stores no chat content', async
   turn(true, 'complete');
   url += '-other';
   await finish();
+  for (url of ['https://gemini.google.com/u/0/mini', 'https://example.com/app']) {
+    turn(true, 'complete');
+    await finish();
+  }
   assert.equal(probes, 3);
   assert.deepEqual(writes.map(([file, data]) => [file, data.replace(/^\S+ /, '').trim()]), [
     ['last-reply.log', 'no-body'], ['last-reply.log', 'body-hidden'], ['last-reply.log', 'body-layout'],
   ]);
   assert.doesNotMatch(JSON.stringify(writes), /private/);
-});
-
-test('attachWindowRenderThrottle injects on dom-ready and honors opt-out env', async t => {
-  {
-    const win = new EventEmitter();
-    win.isDestroyed = () => false;
-    win.isFocused = () => true;
-    const wc = new EventEmitter();
-    let url = 'file:///app/src/loading.html';
-    const executed = [];
-    wc.isDestroyed = () => false;
-    wc.getType = () => 'window';
-    wc.getURL = () => url;
-    wc.executeJavaScript = async code => { executed.push(code); };
-    win.contentView = {children: [{webContents: wc}]};
-
-    assert.equal(throttle.attachWindowRenderThrottle(win, {env: {}}), true);
-    assert.equal(throttle.attachWindowRenderThrottle(win, {env: {}}), false, 'not attached twice');
-    assert.equal(executed.length, 0, 'non-Gemini URL skipped');
-
-    url = 'https://gemini.google.com/app/x';
-    wc.emit('dom-ready');
-    assert.equal(executed.length, 1);
-    assert.match(executed[0], /setUnfocused\(false\)/);
-    win.emit('closed');
-  }
-
-  const win2 = new EventEmitter();
-  win2.isDestroyed = () => false;
-  win2.isFocused = () => true;
-  win2.contentView = {children: []};
-  assert.equal(throttle.attachWindowRenderThrottle(win2, {env: {GEMINI_DISABLE_BLUR_THROTTLE: '1'}}), false);
 });

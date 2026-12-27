@@ -12,6 +12,18 @@ const stateDir = path.join(base,'tasks');
 const bridge=require('./task-bridge.cjs');
 const proxyMod=require('./proxy.cjs');
 const activity=bridge.activity();
+const quitOnCloseFile=path.join(base,'quit-on-close');
+let quitOnClose=false;
+function setQuitOnClose(item){
+  try {
+    if(item.checked) fs.writeFileSync(quitOnCloseFile,'1','utf8');
+    else fs.rmSync(quitOnCloseFile,{force:true});
+    quitOnClose=item.checked;
+  } catch(error) {
+    item.checked=quitOnClose;
+    console.warn('Could not save close preference:',error.message);
+  }
+}
 const consentFile=path.join(base,'consent.json');
 let consentSet=new Set();
 const userDisconnected=new Set();
@@ -145,6 +157,7 @@ function boot() {
   fs.mkdirSync(logs, {recursive:true});
   fs.mkdirSync(crashes, {recursive:true});
   loadConsent();
+  quitOnClose=fs.existsSync(quitOnCloseFile);
   originalProxyEnv=proxyMod.snapshotProxyEnv(process.env);
   currentProxy=proxyMod.loadProxyConfig(base);
   bootNativeProxyFlags=proxyMod.syncNativeProxyResolver(currentProxy);
@@ -186,7 +199,7 @@ function boot() {
   } catch {}
   process.env.GEMINI_ENABLE_LOCAL_FILE_SYSTEM ??= 'true';
   manager = require('./enhance.cjs').install(electron, {
-    registerShortcuts:false, autoThrottle:false, locale:'zh',
+    registerShortcuts:false, locale:'zh',
     editor:path.join(process.env.SystemRoot,'System32','notepad.exe'),
   });
   // Never inject the legacy picker helper. The optional default-tasks-mode
@@ -430,7 +443,12 @@ function menu(wc,params) {
 function ready(api) {
   host=api;
   const command=cmd=>host.command({cmd});
-  manager.attachRenderThrottle(host.mainWindow());
+  const quit=()=>{
+    if(isQuitting)return;
+    isQuitting=true;
+    armExitWatchdog(2500);
+    command('QUIT');
+  };
   try {
     const icon=nativeImage.createFromPath(path.resolve(__dirname,'../assets/icon.png'));
     tray=new Tray(icon.resize({width:20,height:20}));
@@ -442,7 +460,9 @@ function ready(api) {
       {label:'脚本管理',click:()=>open('userscripts')},
       {label:'重新加载',click:()=>command('RELOAD')},
       {label:'停用所有脚本',click:()=>manager.disableAllScripts({reloadPages:true})},
-      {type:'separator'},{label:'退出',click:()=>{isQuitting=true;armExitWatchdog(2500);command('QUIT');}},
+      {type:'separator'},
+      {label:'关闭主窗口时退出',type:'checkbox',checked:quitOnClose,click:setQuitOnClose},
+      {label:'退出',click:quit},
     ]));
   } catch(error) { tray?.destroy(); tray=null; console.warn('Tray unavailable:',error.message); }
   // Keep rendering unthrottled while visible OR while a reply turn is actively
@@ -454,7 +474,7 @@ function ready(api) {
       const win = host?.mainWindow?.();
       if (!win || win.isDestroyed?.()) return;
       const generating = activeTurns > 0 || postTurnTimer !== null;
-      manager?.throttle?.setWindowGenerating?.(win, generating);
+      // Do not wrap page rAF or pause CSS on blur: both can stall Angular rendering.
       const hiddenOrMin = Boolean(
         (typeof win.isVisible === 'function' && !win.isVisible()) ||
         (typeof win.isMinimized === 'function' && win.isMinimized())
@@ -469,6 +489,10 @@ function ready(api) {
     } catch {}
   };
   if (mainWin && typeof mainWin.on === 'function') {
+    mainWin.on('close',()=>{
+      // The native close handler may already have hidden the window to tray.
+      if(quitOnClose && tray && !isQuitting) setImmediate(quit);
+    });
     mainWin.on('hide', syncThrottlingState);
     mainWin.on('minimize', syncThrottlingState);
     mainWin.on('show', syncThrottlingState);
@@ -595,7 +619,7 @@ function replyLayoutState() {
 async function checkCompletedReply(wc, url) {
   try {
     const current = () => !isQuitting && !wc.isDestroyed() && host.chat() === wc && wc.getURL() === url;
-    if (!wc || !manager.throttle.isGeminiMainPageUrl(url) || !current() || manager.isSafeMode()) return;
+    if (!wc || !manager.isAllowedTargetUrl(url) || manager.detectSurface(url) !== 'main' || !current() || manager.isSafeMode()) return;
     const state = await wc.executeJavaScriptInIsolatedWorld(1001, [{code:`(${replyLayoutState})()`}]);
     if (!current() || activeTurns || postTurnTimer) return;
     if (!['no-turn', 'no-response', 'no-body', 'body-hidden', 'body-layout'].includes(state)) return;

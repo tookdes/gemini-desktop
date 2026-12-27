@@ -93,9 +93,8 @@ const settingsHtml='settings/settings.html';
 write(settingsHtml,patch(read(settingsHtml),'</body>','<script src="linux-settings-userscripts.js"></script><script src="windows-settings.js"></script></body>'));
 const top='top_bar/top_bar_preload.js';
 write(top,read(top)+'\n'+fs.readFileSync(path.join(__dirname,'topbar.js'),'utf8'));
-for(const name of ['windows.cjs','proxy.cjs','task-bridge.cjs','task-mode.js','enhance.cjs','throttle.cjs','windows-settings.js']) {
+for(const name of ['windows.cjs','proxy.cjs','task-bridge.cjs','task-mode.js','enhance.cjs','windows-settings.js']) {
   const from=path.join(__dirname,name);
-  if(name==='throttle.cjs'&&!fs.existsSync(from))continue;
   const code=fs.readFileSync(from,'utf8');
   write(name==='windows-settings.js'?'settings/'+name:name,name==='windows.cjs'?patch(code,'__INVENTORY_HASH__',taskHash):code);
 }

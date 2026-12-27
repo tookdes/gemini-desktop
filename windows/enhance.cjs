@@ -53,6 +53,12 @@ const BUILTIN_SCRIPTS = [
     labels: {zh: '默认使用任务模式', en: 'Default to Tasks Mode'},
   },
   {
+    filename: 'focus-input-after-voice.js',
+    match: /focus[-_]?input[-_]?after[-_]?voice/i,
+    defaultEnabled: false,
+    labels: {zh: '语音结束后自动聚焦输入框', en: 'Focus Input After Voice'},
+  },
+  {
     filename: 'batch-delete-chats.js',
     match: /batch[-_]?delete[-_]?chats/i,
     defaultEnabled: false,
@@ -364,7 +370,6 @@ function install(electron, options = {}) {
   const childProcess = options.childProcess || require('node:child_process');
   const logger = options.logger || console;
   const app = electron.app;
-  const throttle = options.throttle || require('./throttle.cjs');
   const spawn = options.spawn || childProcess.spawn;
   const editor = options.editor || process.env.GEMINI_JS_EDITOR || 'notepad.exe';
   const platform = options.platform || process.platform;
@@ -636,25 +641,6 @@ function install(electron, options = {}) {
     accelerator: options.accelerator,
   });
 
-  // Optional: auto-attach the render throttle to BrowserWindows as they appear.
-  // BaseWindow based apps should call `manager.attachRenderThrottle(win)` from
-  // their own window-creation path instead.
-  if (options.autoThrottle !== false) {
-    try {
-      app?.on?.('browser-window-created', (_event, win) => {
-        try {
-          throttle.attachWindowRenderThrottle(win, {env});
-        } catch (err) {
-          logger?.warn?.('[enhance] render throttle attach failed:', err?.message || err);
-        }
-      });
-    } catch {}
-  }
-
-  function attachRenderThrottle(win, throttleOptions) {
-    return throttle.attachWindowRenderThrottle(win, Object.assign({env}, throttleOptions || {}));
-  }
-
   const enhanced = Object.assign({}, manager, {
     enhanceVersion: 1,
     installOptions: {configDir, userDataDir, builtinDir, seededFirstRun},
@@ -666,8 +652,6 @@ function install(electron, options = {}) {
     toggleAutoAllow,
     setSafeMode: setSessionSafeMode,
     isSessionSafeMode,
-    attachRenderThrottle,
-    throttle,
     shortcuts: shortcutController,
     uninstall() {
       try {
