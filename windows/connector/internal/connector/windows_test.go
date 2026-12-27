@@ -4,6 +4,7 @@ package connector
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net"
@@ -186,6 +187,32 @@ func TestWindowsNetworkFingerprint(t *testing.T) {
 	for _, want := range []string{"Ethernet", "WiFi", "192.168.1.10", "10.0.0.20"} {
 		if !strings.Contains(fp1, want) {
 			t.Fatalf("fingerprint missing %q: %q", want, fp1)
+		}
+	}
+}
+
+func TestShouldReconnectImmediately(t *testing.T) {
+	unavailable := fmt.Errorf("recv: %w", &rpc.StatusError{Code: rpc.CodeUnavailable})
+	for _, tc := range []struct {
+		name      string
+		connected bool
+		uptime    time.Duration
+		err       error
+		want      bool
+	}{
+		{"clean close at threshold", true, 5 * time.Second, nil, true},
+		{"short stream", true, 5*time.Second - time.Nanosecond, unavailable, false},
+		{"closed pipe", true, time.Minute, fmt.Errorf("send tool result: %w", io.ErrClosedPipe), true},
+		{"unavailable", true, time.Minute, unavailable, true},
+		{"internal", true, time.Minute, fmt.Errorf("recv: %w", &rpc.StatusError{Code: rpc.CodeInternal}), true},
+		{"dial failed", false, time.Minute, unavailable, false},
+		{"closed before ack", false, time.Minute, nil, false},
+		{"unauthenticated", true, time.Minute, &rpc.StatusError{Code: rpc.CodeUnauthenticated}, false},
+		{"http auth failure", true, time.Minute, &rpc.StatusError{Code: rpc.CodeInternal, HTTP: http.StatusForbidden}, false},
+		{"other error", true, time.Minute, errors.New("unexpected error"), false},
+	} {
+		if got := shouldReconnectImmediately(tc.connected, tc.uptime, tc.err); got != tc.want {
+			t.Errorf("%s: got %v, want %v", tc.name, got, tc.want)
 		}
 	}
 }
