@@ -70,7 +70,10 @@ changes.push(
   ['qe=r,r.on("data"','Nn&&(clearTimeout(Nn),Nn=null),qe=r,r.on("data"'],
   ['let o=t.id;if(n==="start"&&ib)',`let o=t.id;if((n==="start"||n==="complete")&&t===Qn())${win}.turn(i,n);if(n==="start"&&ib)`],
   ['if(i==="TASK_STATE"){',`if(i==="FILE_TOOL"){${win}.tool(n);return}if(i==="TASK_STATE"){`],
-  ['mainWindow:yi,account:II,','mainWindow:yi,chat:Qn,account:II,folders:()=>Ef(""),attach:(wc,key,folder)=>GV(wc,key,folder,true),'],
+  ['mainWindow:yi,account:II,','mainWindow:yi,computer:XC,chat:Qn,account:II,folders:()=>Ef(""),attach:(wc,key,folder)=>GV(wc,key,folder,true),'],
+  ['function Cf(){Bg=!1;',`function Cf(){${win}.notify('waiting');Bg=!1;`],
+  ['if(i==="FILE_TOOL"){',`if(i==="CUA_REQUEST"){void ${win}.computerRequest(n);return}if(i==="FILE_TOOL"){`],
+  ['...t.accountKey!==void 0?{account_key:t.accountKey}:{}','...t.cua_request_id!==void 0?{cua_request_id:t.cua_request_id,cua_allow:t.cua_allow===true}:{},...t.accountKey!==void 0?{account_key:t.accountKey}:{}'],
   ['if(qe){qe.removeAllListeners();try{qe.destroy()','if(qe){qe.removeAllListeners();qe.on("error",()=>{});try{qe.destroy()'],
   ['function Ef(t){let e=await XC(',`function Ef(t){if(!VC())return {mounted:[],attached:[],connectorUnavailable:true};let e=await XC(`],
   ['...t.accountKey!==void 0?{account_key:t.accountKey}:{}','...t.accountKey!==void 0?{account_key:t.accountKey}:{},...t.command_sandbox!==void 0?{command_sandbox:t.command_sandbox}:{},...t.restrict_file_tools!==void 0?{restrict_file_tools:t.restrict_file_tools}:{},...t.browser_tools!==void 0?{browser_tools:t.browser_tools}:{},...t.browser_script_tools!==void 0?{browser_script_tools:t.browser_script_tools}:{},...t.use_antigravity_mcp!==void 0?{use_antigravity_mcp:t.use_antigravity_mcp}:{},...t.file_backups!==void 0?{file_backups:t.file_backups}:{},...t.proxy_mode!==void 0?{proxy_mode:t.proxy_mode}:{},...t.proxy_url!==void 0?{proxy_url:t.proxy_url}:{},...t.proxy_bypass!==void 0?{proxy_bypass:t.proxy_bypass}:{},...t.device_id!==void 0?{device_id:t.device_id}:{},...t.target_surface!==void 0?{target_surface:t.target_surface}:{}'],
@@ -88,6 +91,7 @@ const early=fs.readFileSync(path.join(__dirname,'early-preload.js'),'utf8');
 for(const name of ['preload.js','minichat/minichat_preload.js']) write(name,read(name)+'\n'+early);
 const settings='settings/settings_preload.js';
 const methods={getUserscripts:'get-userscripts',setUserscriptsConfig:'set-userscripts-config',reloadUserscripts:'reload-userscripts',openUserscriptsFolder:'open-userscripts-folder',readUserscript:'read-userscript',openUserscriptFile:'open-userscript-file',deleteUserscript:'delete-userscript',getEnhancedStatus:'enhanced-status',getPolicy:'enhanced-policy',setPolicy:'enhanced-set-policy',getProxy:'enhanced-get-proxy',setProxy:'enhanced-set-proxy',testProxy:'enhanced-test-proxy',getDevices:'enhanced-devices',unregisterDevice:'enhanced-unregister-device',reregisterDevice:'enhanced-reregister-device',setEnhancedTasks:'enhanced-tasks',runInventory:'enhanced-inventory',attachFolderToChat:'enhanced-attach',copyLocalDraft:'enhanced-copy'};
+methods.setComputerSession='enhanced-computer-session';
 const api=Object.entries(methods).map(([name,channel])=>`${name}:arg=>t.ipcRenderer.invoke('settings:${channel}',arg)`).join(',');
 const extra='fillInput:arg=>t.ipcRenderer.invoke(\'settings:enhanced-fill\',arg)';
 write(settings,patch(read(settings),'"settingsApi",{','"settingsApi",{'+api+','+extra+',onEnhancedTab:cb=>t.ipcRenderer.on("enhanced:tab",(_,tab)=>cb(tab)), '));
@@ -95,7 +99,7 @@ const settingsHtml='settings/settings.html';
 write(settingsHtml,patch(read(settingsHtml),'</body>','<script src="linux-settings-userscripts.js"></script><script src="windows-settings.js"></script></body>'));
 const top='top_bar/top_bar_preload.js';
 write(top,read(top)+'\n'+fs.readFileSync(path.join(__dirname,'topbar.js'),'utf8'));
-for(const name of ['windows.cjs','proxy.cjs','task-bridge.cjs','task-mode.js','enhance.cjs','windows-settings.js']) {
+for(const name of ['windows.cjs','computer-use.cjs','proxy.cjs','task-bridge.cjs','task-mode.js','enhance.cjs','windows-settings.js']) {
   const from=path.join(__dirname,name);
   const code=fs.readFileSync(from,'utf8');
   write(name==='windows-settings.js'?'settings/'+name:name,name==='windows.cjs'?patch(code,'__INVENTORY_HASH__',taskHash):code);

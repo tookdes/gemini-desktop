@@ -8,6 +8,7 @@
 
 - **特性**：支持官方 Prod `1.27.4` 与 Teamfood `1.30.6` 双基线，内置 Windows 本地 Tasks 连接器（`EnhancedTasks.exe`，含文件读写/搜索/多模态附件、Job Object 命令/Python 执行、本地与 Antigravity MCP、CDP 浏览器工具、Google Drive 读写及安全路径边界）、用户脚本管理（新增 [`userscripts/hide-suggestions.js`](userscripts/hide-suggestions.js) 与 [`userscripts/perf-long-chat.js`](userscripts/perf-long-chat.js)）以及生成状态感知的防冻帧与性能优化。
 - **可选脚本**：按 `Ctrl+Shift+U` 开启[多选会话并批量删除](userscripts/batch-delete-chats.js)、[默认使用任务模式](userscripts/default-tasks-mode.js)、[任务模式思考程度](userscripts/task-thinking-level.js)或[语音结束后自动聚焦输入框](userscripts/focus-input-after-voice.js)。四项默认关闭。切换思考程度脚本后，从托盘选择「重新加载」；实际支持以服务端为准。
+- **电脑控制（实验性）**：默认关闭。在 Tasks 设置（`Ctrl+Shift+T`）中按账号开启，可选内置 MCP。不限时，重启后自动恢复；切换对话会解除原窗口绑定。前台目标窗口的截图和控件信息会发给 Gemini，网页仍可能单独确认工具操作。可在设置或托盘查看状态；按 `Ctrl+Alt+F10`（备用 `Ctrl+Alt+Shift+F10`）急停并关闭开关。详见[使用与限制](windows/README.md)。
 - **快速构建**：在 Windows 仓库根目录运行 `python -B windows/build.py --teamfood`（或 `python -B windows/build.py`），产物输出到 `dist/GeminiEnhanced/`。完整使用说明、能力开关与测试命令见 [`windows/README.md`](windows/README.md)。
 
 ## Linux 安装（原版）

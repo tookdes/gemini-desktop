@@ -20,6 +20,25 @@ app.on('web-contents-created',(_e,wc)=>{
   wc.on('did-finish-load',()=>wc.executeJavaScript('window.addEventListener("error",e=>console.error("GE-ERR",e.message,e.filename,e.lineno,e.colno));window.addEventListener("unhandledrejection",e=>console.error("GE-REJ",String(e.reason&&e.reason.stack||e.reason)));').catch(()=>{}));
 });
 process.on('uncaughtException',e=>finish(1,String(e.stack).slice(0,600)));
+// Exercise the installed Electron accelerator parser and OS registration, not
+// just a mocked success. The test dialog always refuses and has no transport.
+async function probeComputerPrompt(){
+  const {globalShortcut}=require('electron');
+  const {create}=require('./resources/app/src/computer-use.cjs');
+  const owner=()=>({accountKey:'smoke',grantRevision:1});
+  let shortcut,registered=false,commands=0;
+  const controller=create({owner,send(){commands++;},electron:{globalShortcut,dialog:{
+    async showMessageBox(options){
+      shortcut=controller.status().shortcut;
+      registered=globalShortcut.isRegistered(shortcut.replace('Ctrl+','Control+')) && options.detail.includes(shortcut);
+      return {response:0,checkboxChecked:false};
+    }
+  }}});
+  const reply=await controller.start(owner());
+  if(!registered||reply.reason!=='declined'||commands||globalShortcut.isRegistered(shortcut.replace('Ctrl+','Control+')))
+    throw Error('Computer Use prompt/stop shortcut check failed: '+reply.reason);
+  return {shortcut,registered,commands,released:true};
+}
 async function run(){
   const top=await until(()=>contents('top_bar/top_bar.html'));
   await until(()=>top.executeJavaScript('!!document.querySelector("#ge-tasks")'));
@@ -33,6 +52,16 @@ async function run(){
   await until(()=>js('document.querySelector("#ge-task-card strong")?.textContent?.trim().length>0'));
   await delay(300);
   result.status=await js('window.settingsApi.getEnhancedStatus()');
+  result.computerUse=await js(`({
+    loaded: typeof window.settingsApi.setComputerSession==='function',
+    locked: document.querySelector('#ge-computer-toggle')?.disabled===true,
+    off: document.querySelector('#ge-computer-toggle')?.getAttribute('aria-checked')==='false',
+    persistent: document.querySelector('#ge-computer-toggle')?.getAttribute('role')==='switch' && document.querySelector('#ge-computer')?.textContent.includes('不限时，重启后自动恢复'),
+    singleConsent: document.querySelector('#ge-computer')?.textContent.includes('开启时确认一次'),
+    shortcut: document.querySelector('#ge-computer')?.textContent.includes('Ctrl+Alt+F10')
+  })`);
+  if(!Object.values(result.computerUse).every(Boolean) || result.status?.computer?.available!==false)
+    throw Error('Computer Use should be disabled without native login');
   result.dom=await js(`({tabs:[...document.querySelectorAll('.nav-item')].map(t=>t.id),active:document.querySelector('.tab-content.active')?.id,card:document.querySelector('#ge-task-card')?.innerText,hasAddFolder:!!document.getElementById('label-add-connected-folder')})`);
   save();
   const image=async name=>{try{const img=await settings.capturePage();fs.writeFileSync(path.join(dir,name+'.png'),img.toPNG())}catch{result.screenshotUnavailable=true}};
@@ -65,6 +94,9 @@ async function run(){
   result.taskMode = await require('./task-mode.smoke.cjs')();
   save();
   result.batchDelete = await require('./batch-delete.smoke.cjs')();
+  save();
+  result.computerPrompt=await probeComputerPrompt();
+  result.desktopLaunchCard=await require('./computer-use.smoke.cjs')(until);
   save();
   result.connectorProbe=await require('./resources/app/src/main.js').probe();
   const pass = result.inventory && result.connectorProbe === 'connected' &&

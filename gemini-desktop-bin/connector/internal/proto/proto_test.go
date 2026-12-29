@@ -7,6 +7,25 @@ import (
 	"time"
 )
 
+func TestVisualToolImageWireFormat(t *testing.T) {
+	if CapabilityComputerUse != 492 {
+		t.Fatal("incorrect visual tools capability")
+	}
+	// beyond.Value.image = 7; Image.height/width/value = 3/4/5; Blob.content = 3.
+	want := []byte{0x3a, 0x0a, 0x18, 2, 0x20, 3, 0x2a, 4, 0x1a, 2, 0xff, 0xd8}
+	v, err := RobinValueFromAny(&RobinImage{HeightPx: 2, WidthPx: 3, Value: &RobinBlob{Content: []byte{0xff, 0xd8}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := v.MarshalPB(); err != nil || !bytes.Equal(got, want) {
+		t.Fatalf("image = %x (%v), want %x", got, err, want)
+	}
+	var decoded RobinValue
+	if err := decoded.UnmarshalPB(want); err != nil || !reflect.DeepEqual(decoded.AsAny(), v.AsAny()) {
+		t.Fatalf("image round trip failed: %#v (%v)", decoded, err)
+	}
+}
+
 func TestStructVsRobinStructWireFormat(t *testing.T) {
 	input := map[string]any{
 		"status": "completed",

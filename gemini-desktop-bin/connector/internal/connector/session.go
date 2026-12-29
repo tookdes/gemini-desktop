@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -52,6 +53,26 @@ type managedSession struct {
 	handoffPending bool
 }
 
+// Order grant boundaries and stream opens even on systems where several
+// back-to-back events share the same clock tick. Mark opens before dialing.
+var toolOrder atomic.Uint64
+
+// A sensitive tool grant can be tied to one authenticated stream, not just
+// a chat name: reconnecting to the same routing key must not inherit it.
+type toolStream struct {
+	context.Context
+	acctSeq uint64
+	opened  uint64
+}
+
+// SensitiveToolPolicy suppresses argument/result logs and rechecks permission
+// just before sending a batch (other calls in the batch may have taken minutes).
+type SensitiveToolPolicy interface {
+	IsSensitiveTool(name string, args map[string]any) bool
+	AllowResult(ctx context.Context, execCtx tools.ExecContext) bool
+	StreamCompleted(ctx context.Context)
+}
+
 // SessionManager supervises per-conversation ExecuteRemoteTools streams.
 type SessionManager struct {
 	opener             StreamOpener
@@ -62,6 +83,7 @@ type SessionManager struct {
 	onAuthErrorSeq     func(uint64)
 	onNeedToken        func()
 	onSessionEnd       func(chatID string)
+	sensitiveTools     SensitiveToolPolicy
 	dispatcher         *tools.Dispatcher
 	folders            *tools.FolderStore
 	toolLogDetail      string
@@ -95,6 +117,7 @@ type SessionManagerConfig struct {
 	OnAuthErrorSeq     func(uint64)
 	OnNeedToken        func()
 	OnSessionEnd       func(chatID string)
+	SensitiveTools     SensitiveToolPolicy
 	Dispatcher         *tools.Dispatcher
 	Folders            *tools.FolderStore
 	ToolLogDetail      string
@@ -145,6 +168,7 @@ func NewSessionManager(cfg SessionManagerConfig) *SessionManager {
 		onAuthErrorSeq:     cfg.OnAuthErrorSeq,
 		onNeedToken:        cfg.OnNeedToken,
 		onSessionEnd:       cfg.OnSessionEnd,
+		sensitiveTools:     cfg.SensitiveTools,
 		dispatcher:         cfg.Dispatcher,
 		folders:            cfg.Folders,
 		toolLogDetail:      normalizeToolLogDetail(cfg.ToolLogDetail),
@@ -627,11 +651,17 @@ func shouldReconnectImmediately(connected bool, uptime time.Duration, err error)
 }
 
 func (sm *SessionManager) runSingleStream(ctx context.Context, sess *managedSession, devID string) (terminal bool, connected bool, noActive bool, err error) {
+	opened := toolOrder.Add(1)
 	stream, err := sm.opener(ctx)
 	if err != nil {
 		return false, false, false, fmt.Errorf("open ExecuteRemoteTools stream: %w", err)
 	}
 	defer stream.Close()
+	if sm.sensitiveTools != nil {
+		streamCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		ctx = &toolStream{Context: streamCtx, acctSeq: sess.acctSeq, opened: opened}
+	}
 
 	var handshakeTimer *time.Timer
 	if sm.handshakeTimeout > 0 {
@@ -698,6 +728,7 @@ func (sm *SessionManager) runSingleStream(ctx context.Context, sess *managedSess
 				AccountKey: sess.acctKey,
 			}
 			responses := sm.executeFunctionCalls(ctx, execCtx, resp.ToolCall.FunctionCalls)
+			sm.guardSensitiveResults(ctx, execCtx, resp.ToolCall.FunctionCalls, responses)
 
 			if err := stream.Send(&proto.ExecuteRemoteToolsRequest{
 				ToolResult: &proto.ClientFunctionCallResult{
@@ -710,9 +741,42 @@ func (sm *SessionManager) runSingleStream(ctx context.Context, sess *managedSess
 		}
 
 		if resp.SessionComplete != nil {
+			// A clean turn boundary is distinct from a disconnected stream.
+			if sm.sensitiveTools != nil {
+				sm.sensitiveTools.StreamCompleted(ctx)
+			}
 			sm.log.Printf("[connector] Session %s SessionComplete.", sess.key)
 			return true, connected, false, nil
 		}
+	}
+}
+
+func (sm *SessionManager) guardSensitiveResults(ctx context.Context, execCtx tools.ExecContext, calls []*proto.FunctionCall, responses []*proto.FunctionResponse) {
+	if sm.sensitiveTools == nil {
+		return
+	}
+	// executeFunctionCalls preserves order and skips nil calls. Classify from
+	// the original request, not a server/tool label inside an untrusted result.
+	for _, r := range responses {
+		for len(calls) > 0 && calls[0] == nil {
+			calls = calls[1:]
+		}
+		var args map[string]any
+		if len(calls) > 0 {
+			if calls[0].Args != nil {
+				args = calls[0].Args.AsMap()
+			}
+			calls = calls[1:]
+		}
+		if r == nil || !sm.sensitiveTools.IsSensitiveTool(r.Name, args) || sm.sensitiveTools.AllowResult(ctx, execCtx) {
+			continue
+		}
+		// Only a soft error without tool data is safe after revocation.
+		r.Attachments = nil
+		if r.Response != nil && r.Response.AsMap()["error"] != nil {
+			continue
+		}
+		r.Response, _ = proto.RobinStructFromMap(map[string]any{"error": "authorization ended", "error_code": "USER_STOPPED"})
 	}
 }
 
@@ -745,7 +809,9 @@ func (sm *SessionManager) executeFunctionCalls(ctx context.Context, execCtx tool
 			args = fc.Args.AsMap()
 		}
 		tr := sm.dispatcher.Dispatch(ctx, execCtx, fc.Name, args)
-		sm.logToolExecution(fc.Name, args, tr.Data, tr.Attachments)
+		if sm.sensitiveTools == nil || !sm.sensitiveTools.IsSensitiveTool(fc.Name, args) {
+			sm.logToolExecution(fc.Name, args, tr.Data, tr.Attachments)
+		}
 
 		rs, convErr := proto.RobinStructFromMap(tr.Data)
 		if convErr != nil {

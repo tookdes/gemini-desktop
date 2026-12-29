@@ -45,6 +45,7 @@ type Server struct {
 	done   chan struct{}
 	pushCh chan any
 	once   sync.Once
+	OnCUA  func(cmd, account, requestID string, allow bool) (CUAStatus, error)
 }
 
 func Listen(name string, h Hooks) (*Server, error) {
@@ -111,12 +112,12 @@ func (s *Server) Serve(ctx context.Context) error {
 		if len(b) == 0 {
 			continue
 		}
-		var msg Message
+		var msg shellMessage
 		if uerr := json.Unmarshal(b, &msg); uerr != nil {
 			s.log.Printf("[connector] IPC: ignoring malformed parent message: %v", uerr)
 			continue
 		}
-		if s.handleMessage(&msg) {
+		if s.handleShellMessage(&msg) {
 			return nil
 		}
 	}

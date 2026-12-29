@@ -520,6 +520,17 @@ const NEGATIVE_SUBSTRING_REGEX =
 const DESTRUCTIVE_CONTEXT_REGEX =
   /(删除此对话|删除对话|删除聊天|删除活动记录|永久删除|确定要删除|移除扩展|断开连接|退出账号|举报内容|撤销权限|delete this chat|delete chat|delete conversation|delete activity|permanently delete|are you sure you want to delete|remove extension|unlink|revoke access)/i;
 
+// Never treat OS control consent as a routine action, even with custom keywords.
+const COMPUTER_CONTROL_REGEX = /computer[\s_-]*(?:use|control)|\bcua\b|(?:control|operate|use|access|take over|see|view|share|capture|record)\b.{0,40}\b(?:computer|desktop|device|pc|mouse|keyboard|screen)\b|(?:screen|desktop)\s*(?:capture|shots?|sharing)|(?:控制|操作|使用|访问|存取|接管|查看|共享|擷取).{0,12}(?:电脑|電腦|计算机|計算機|本机|本機|桌面|设备|裝置|鼠标|滑鼠|键盘|鍵盤|屏幕|螢幕)|(?:电脑|電腦|桌面|本机|本機)(?:控制|操作)|屏幕截图|螢幕截圖/i;
+
+// The Windows shell handles first-launch cards only after correlating a
+// temporary local MCP grant with the active chat. Never use the generic
+// button scorer for them (even if a custom keyword matches).
+function isDesktopLaunchPrompt(text) {
+  return typeof navigator !== 'undefined' && navigator.platform === 'Win32' &&
+    /(?:run\s+open_app\s*[?？]|allow\s+gemini\s+to\s+run\s+open_app\b|(?:运行|執行|执行)\s*open_app\s*[?？])/i.test(text);
+}
+
 const REMOTE_COMPUTER_CARD_REGEX =
   /(remote\s+computer|cloud\s+computer|remote\s+sandbox|cloud\s+sandbox|远程计算机|远程电脑|远端计算机|远端电脑|远程沙箱|云端计算机|云端电脑|云端容器|云端沙箱|遠端電腦|遠端計算機|遠端沙箱|雲端電腦|雲端計算機|雲端容器|雲端沙箱|\/working_dir\/c_[a-z0-9]+)/i;
 
@@ -813,7 +824,7 @@ function isClickable(btn) {
 function scoreButton(rawLabel) {
   if (!rawLabel || rawLabel.length > 36) return 0;
   const norm = rawLabel.toLowerCase();
-  if (BLOCKED_BUTTON_REGEX.test(norm) || NEGATIVE_SUBSTRING_REGEX.test(norm)) return 0;
+  if (COMPUTER_CONTROL_REGEX.test(norm) || BLOCKED_BUTTON_REGEX.test(norm) || NEGATIVE_SUBSTRING_REGEX.test(norm)) return 0;
 
   if (config.customKeywords.trim()) {
     const customList = config.customKeywords
@@ -907,7 +918,7 @@ function isRemoteComputerContext(btn, dialog, inMainOrChat) {
   if (responseBoundary) {
     let respText = String(responseBoundary.textContent || '').replace(/\s+/g, ' ');
     if (respText.length > 8000) respText = respText.slice(-8000);
-    if (REMOTE_COMPUTER_PROMPT_REGEX.test(respText)) return true;
+    if (COMPUTER_CONTROL_REGEX.test(respText) || REMOTE_COMPUTER_PROMPT_REGEX.test(respText)) return true;
   }
 
   return false;
@@ -921,6 +932,19 @@ function logSkippedRemoteComputer(btn, label) {
 
 function isSafeContext(btn, score, label) {
   if (closestDeep(btn, EXCLUDED_CONTAINER_SELECTOR)) return false;
+  if (typeof navigator !== 'undefined' && navigator.platform === 'Win32') {
+    let card = btn;
+    for (let i = 0; card && i < 12; i++, card = getParentDeep(card)) {
+      if (card === document.body || card.matches?.('main, chat-window, [role="main"]')) break;
+      if (isDesktopLaunchPrompt(card.textContent || '')) return false;
+      if (card.matches?.('model-response, [data-message-id], [role="dialog"]')) break;
+    }
+  }
+  const prompt = closestDeep(btn, `${PROMPT_CARD_SELECTOR}, model-response, [data-message-id], dialog, [role="dialog"], [role="alertdialog"], .cdk-overlay-pane`);
+  for (const node of [btn, prompt, btn.parentElement?.parentElement]) {
+    if (node && COMPUTER_CONTROL_REGEX.test([node.textContent, node.id, node.className,
+      node.getAttribute?.('aria-label'), node.getAttribute?.('data-test-id')].join(' ').replace(/\s+/g, ' '))) return false;
+  }
 
   const path = window.location?.pathname || '';
   if (
@@ -937,7 +961,7 @@ function isSafeContext(btn, score, label) {
   );
   if (dialog) {
     const dialogText = String(dialog.textContent || '').replace(/\s+/g, ' ');
-    if (DESTRUCTIVE_CONTEXT_REGEX.test(dialogText)) return false;
+    if (COMPUTER_CONTROL_REGEX.test(dialogText) || DESTRUCTIVE_CONTEXT_REGEX.test(dialogText)) return false;
     if (isRemoteComputerContext(btn, dialog, null)) {
       logSkippedRemoteComputer(btn, label);
       return false;
@@ -1069,6 +1093,8 @@ try {
         !disposed &&
         config.enabled &&
         config.autoNativeConfirm &&
+        !isDesktopLaunchPrompt(msgText) &&
+        !COMPUTER_CONTROL_REGEX.test(msgText.replace(/\s+/g, ' ')) &&
         !DESTRUCTIVE_CONTEXT_REGEX.test(msgText) &&
         !REMOTE_COMPUTER_CARD_REGEX.test(msgText)
       ) {
@@ -1146,6 +1172,8 @@ function syncPopoverStatusPill() {
 function updateWidgetUI(lastActionLabel) {
   syncPopoverStatusPill();
   if (!widgetRoot || !widgetText) return;
+  const currentPolicy = config.enabled ? config.allowPolicy : 'paused';
+  if (widgetRoot.getAttribute('data-ge-policy') !== currentPolicy) widgetRoot.setAttribute('data-ge-policy', currentPolicy);
 
   if (!config.enabled) {
     clearFlashTimer();

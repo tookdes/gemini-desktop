@@ -18,6 +18,7 @@ import (
 	"unicode/utf16"
 	"unicode/utf8"
 
+	"gemini-connector/internal/cua"
 	"gemini-connector/internal/proto"
 )
 
@@ -33,7 +34,7 @@ const (
 	findFoldersTimeout  = 4 * time.Second
 )
 
-// Dispatcher dispatches Gemini Robin remote tool calls to Linux implementations.
+// Dispatcher dispatches Gemini Robin remote tool calls to Windows implementations.
 type Dispatcher struct {
 	Folders             *FolderStore
 	Backup              *BackupManager
@@ -53,6 +54,8 @@ type Dispatcher struct {
 	// to show the most recent tool-call outcome.
 	OnResult       func(name string, ok bool)
 	OnResultDetail func(name string, ok bool, status string, exitCode *int)
+	ComputerUse    func(context.Context, ExecContext, string, map[string]any) ToolResult
+	DesktopMCP     DesktopMCPProvider
 }
 
 // Config configures a tool Dispatcher.
@@ -149,6 +152,13 @@ func (d *Dispatcher) Dispatch(ctx context.Context, execCtx ExecContext, toolName
 func (d *Dispatcher) dispatch(ctx context.Context, execCtx ExecContext, toolName string, args map[string]any) ToolResult {
 	if args == nil {
 		args = map[string]any{}
+	}
+	if cua.IsToolName(toolName) {
+		action := cua.NormalizeToolName(toolName)
+		if d.ComputerUse == nil {
+			return ToolResult{Data: cua.MakeErrorStruct(action, cua.ErrCodeUnsupportedPlatform, "computer use is disabled on this device")}
+		}
+		return d.ComputerUse(ctx, execCtx, action, args)
 	}
 	switch canonicalToolName(toolName) {
 	case "ListDir":
@@ -277,11 +287,13 @@ func (d *Dispatcher) dispatch(ctx context.Context, execCtx ExecContext, toolName
 }
 
 func (d *Dispatcher) handleListMcpServers(ctx context.Context, execCtx ExecContext, args map[string]any) ToolResult {
-	if d.MCP == nil {
-		return ToolResult{Data: map[string]any{"servers": []any{}}}
-	}
 	serverFilter, _ := ArgString(args, "ServerName", "server_name")
-	return ToolResult{Data: d.MCP.ListServers(ctx, execCtx.ChatID, serverFilter)}
+	serverFilter = strings.TrimSpace(serverFilter)
+	var entries []any
+	if d.MCP != nil && !isDesktopServer(serverFilter) {
+		entries, _ = d.MCP.ListServers(ctx, execCtx.ChatID, serverFilter)["servers"].([]any)
+	}
+	return d.listWithDesktop(ctx, execCtx, serverFilter, entries)
 }
 
 func (d *Dispatcher) handleExecuteMcp(ctx context.Context, execCtx ExecContext, args map[string]any) ToolResult {
@@ -292,6 +304,9 @@ func (d *Dispatcher) handleExecuteMcp(ctx context.Context, execCtx ExecContext, 
 	toolName, ok := ArgString(args, "ToolName", "tool_name")
 	if !ok || strings.TrimSpace(toolName) == "" {
 		return SoftError("Missing required parameter: ToolName")
+	}
+	if isDesktopServer(serverName) {
+		return d.executeDesktop(ctx, execCtx, strings.TrimSpace(toolName), args)
 	}
 	mcpArgs, err := parseMcpArguments(args)
 	if err != nil {
@@ -367,9 +382,9 @@ func canonicalToolName(name string) string {
 		return "ExportFromDrive"
 	case "uploadtodrive", "upload_to_drive":
 		return "UploadToDrive"
-	case "listmcp", "list_mcp", "listmcpservers", "list_mcp_servers":
+	case "listmcp", "list_mcp", "listmcpservers", "list_mcp_servers", "client:list_mcp", "client:list_mcp_servers":
 		return "ListMcpServers"
-	case "executemcp", "execute_mcp", "runmcptool", "run_mcp_tool":
+	case "executemcp", "execute_mcp", "runmcptool", "run_mcp_tool", "client:execute_mcp", "client:run_mcp_tool":
 		return "ExecuteMcp"
 	case "browserlistpages", "browser_list_pages":
 		return "BrowserListPages"

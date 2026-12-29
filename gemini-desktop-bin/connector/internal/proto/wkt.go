@@ -88,6 +88,7 @@ const (
 	ValueKindBool
 	ValueKindStruct
 	ValueKindList
+	ValueKindImage
 )
 
 // Struct represents google.protobuf.Struct (map<string, Value> fields = 1).
@@ -445,8 +446,26 @@ type RobinListValue struct {
 	Values []*RobinValue
 }
 
+// RobinBlob represents beyond.Blob (learning/genai/beyond/proto/types.proto):
+// oneof data { string location = 1; bytes content = 3; } plus string reference_id = 4.
+type RobinBlob struct {
+	Location    string
+	Content     []byte
+	ReferenceID string
+	Unknown     []byte
+}
+
+// RobinImage represents beyond.Image (learning/genai/beyond/proto/types.proto):
+// int32 height_px = 3; int32 width_px = 4; beyond.Blob value = 5;.
+type RobinImage struct {
+	HeightPx int32
+	WidthPx  int32
+	Value    *RobinBlob
+	Unknown  []byte
+}
+
 // RobinValue represents beyond.Value:
-// oneof kind { NullValue=1; double number_value=2; string string_value=3; bool bool_value=4; Struct struct_value=5; ListValue list_value=6; }
+// oneof kind { NullValue=1; double number_value=2; string string_value=3; bool bool_value=4; Struct struct_value=5; ListValue list_value=6; Image image_value=7; }
 // plus bool will_continue=9 (1.24.6 beyond/structure.proto)
 type RobinValue struct {
 	Kind         ValueKind
@@ -455,6 +474,7 @@ type RobinValue struct {
 	BoolValue    bool
 	StructValue  *RobinStruct
 	ListValue    *RobinListValue
+	ImageValue   *RobinImage
 	WillContinue bool
 	Unknown      []byte
 }
@@ -535,6 +555,14 @@ func RobinValueFromAny(v any) (*RobinValue, error) {
 			return nil, err
 		}
 		return &RobinValue{Kind: ValueKindStruct, StructValue: rs}, nil
+	case *RobinImage:
+		if x == nil {
+			return &RobinValue{Kind: ValueKindNull}, nil
+		}
+		return &RobinValue{Kind: ValueKindImage, ImageValue: x}, nil
+	case RobinImage:
+		cp := x
+		return &RobinValue{Kind: ValueKindImage, ImageValue: &cp}, nil
 	default:
 		return nil, fmt.Errorf("unsupported value type %T", v)
 	}
@@ -577,6 +605,8 @@ func (v *RobinValue) AsAny() any {
 			out[i] = elem.AsAny()
 		}
 		return out
+	case ValueKindImage:
+		return v.ImageValue
 	default:
 		return nil
 	}
@@ -725,6 +755,14 @@ func (v *RobinValue) MarshalPB() ([]byte, error) {
 		if err := e.AppendMessage(6, lv); err != nil {
 			return nil, err
 		}
+	case ValueKindImage:
+		img := v.ImageValue
+		if img == nil {
+			img = &RobinImage{}
+		}
+		if err := e.AppendMessage(7, img); err != nil {
+			return nil, err
+		}
 	}
 	e.AppendBool(9, v.WillContinue)
 	e.AppendRaw(v.Unknown)
@@ -779,6 +817,13 @@ func (v *RobinValue) UnmarshalPB(b []byte) error {
 			}
 			v.Kind = ValueKindList
 			v.ListValue = lv
+		case 7:
+			img := &RobinImage{}
+			if err := d.ReadMessage(img); err != nil {
+				return err
+			}
+			v.Kind = ValueKindImage
+			v.ImageValue = img
 		case 9:
 			v.WillContinue, err = d.ReadBool()
 			if err != nil {
@@ -790,6 +835,97 @@ func (v *RobinValue) UnmarshalPB(b []byte) error {
 				return err
 			}
 			v.Unknown = append(v.Unknown, raw...)
+		}
+	}
+	return nil
+}
+
+func (b *RobinBlob) MarshalPB() ([]byte, error) {
+	if b == nil {
+		return nil, nil
+	}
+	e := NewEncoder(len(b.Content) + len(b.Location) + len(b.ReferenceID) + 16)
+	e.AppendString(1, b.Location)
+	e.AppendBytes(3, b.Content)
+	e.AppendString(4, b.ReferenceID)
+	e.AppendRaw(b.Unknown)
+	return e.Bytes(), nil
+}
+
+func (b *RobinBlob) UnmarshalPB(data []byte) error {
+	d := NewDecoder(data)
+	for d.More() {
+		fn, wt, err := d.NextTag()
+		if err != nil {
+			return err
+		}
+		switch fn {
+		case 1:
+			b.Location, err = d.ReadString()
+		case 3:
+			b.Content, err = d.ReadBytes()
+		case 4:
+			b.ReferenceID, err = d.ReadString()
+		default:
+			var raw []byte
+			raw, err = d.Skip(fn, wt)
+			if err == nil {
+				b.Unknown = append(b.Unknown, raw...)
+			}
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (img *RobinImage) MarshalPB() ([]byte, error) {
+	if img == nil {
+		return nil, nil
+	}
+	sizeHint := 24
+	if img.Value != nil {
+		sizeHint += len(img.Value.Content)
+	}
+	e := NewEncoder(sizeHint)
+	e.AppendInt32(3, img.HeightPx)
+	e.AppendInt32(4, img.WidthPx)
+	if img.Value != nil {
+		if err := e.AppendMessage(5, img.Value); err != nil {
+			return nil, err
+		}
+	}
+	e.AppendRaw(img.Unknown)
+	return e.Bytes(), nil
+}
+
+func (img *RobinImage) UnmarshalPB(data []byte) error {
+	d := NewDecoder(data)
+	for d.More() {
+		fn, wt, err := d.NextTag()
+		if err != nil {
+			return err
+		}
+		switch fn {
+		case 3:
+			img.HeightPx, err = d.ReadInt32()
+		case 4:
+			img.WidthPx, err = d.ReadInt32()
+		case 5:
+			blob := &RobinBlob{}
+			if err = d.ReadMessage(blob); err == nil {
+				img.Value = blob
+			}
+		default:
+			var raw []byte
+			raw, err = d.Skip(fn, wt)
+			if err == nil {
+				img.Unknown = append(img.Unknown, raw...)
+			}
+		}
+		if err != nil {
+			return err
 		}
 	}
 	return nil

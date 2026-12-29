@@ -39,6 +39,39 @@ let manager, tray, host, pendingTab, granted='', registration='waiting';
 let activeTurns = 0, postTurnTimer = null, turnWatchdog = null, syncThrottlingState = () => {};
 let isQuitting = false, exitWatchdog = null, hardExitTimer = null;
 const spawnedChildren = new Set();
+const computerUse=require('./computer-use.cjs');
+let locked=false, suspended=false, trayTip='';
+const computer=computerUse.create({
+  electron,
+  store:computerUse.preferences(path.join(base,'computer-use'),electron.safeStorage),
+  account:()=>host?.account?.(),
+  view:()=>host?.chat?.(),
+  onStatus(state){
+    if(!tray)return;
+    const mode=state.mcp?'含 MCP':'仅原生';
+    const key=state.shortcut?` · ${state.shortcut} 急停`:'';
+    const text=state.enabled?`${mode} · ${state.phase}${key}`:'已关闭';
+    const tip=`Gemini Enhanced · 电脑控制：${text}`;
+    if(tip!==trayTip){tray.setToolTip(tip);trayTip=tip;}
+  },
+  owner(){
+    if(isQuitting||locked||suspended||!tray||!host?.computer||!granted||host.account()!==granted||registration!=='registered')return null;
+    const s=host.status();
+    if(!s.native||s.mode!==9||!s.connected||!s.authorized||!s.enabled)return null;
+    const child=[...spawnedChildren].at(-1);
+    return child?{accountKey:granted,grantRevision,child}:null;
+  },
+  send:msg=>host.computer(msg),
+  terminate(child){
+    if(spawnedChildren.has(child))try{child.kill();}catch{}
+  },
+  foreground:()=>host.chat()?.getURL(),
+  autoOpenView(){
+    const conf=manager?.getMenuSnapshot?.();
+    if(!conf?.autoAllow || conf.safeMode?.session || conf.safeMode?.forced)return null;
+    return host?.chat();
+  },
+});
 function killSpawnedChildren(){
   for(const child of [...spawnedChildren]){
     spawnedChildren.delete(child);
@@ -97,6 +130,7 @@ async function verifyHashAsync(file, expectedSha){
 let grantRevision=0;
 function setGranted(key){
   if(key!==granted){
+    computer.pause();
     grantRevision++;
     granted=key;
     activity.clear();
@@ -111,6 +145,8 @@ function consented(key,present){
 function notify(status,accountKey){
   if(accountKey && (accountKey!==granted || (host && accountKey!==host.account())))return;
   if(['registered','registration-failed','waiting'].includes(status)) registration=status;
+  if(status==='waiting'||status==='registration-failed')computer.pause(status==='registration-failed'?'registration':undefined);
+  if(status==='registered')void computer.restore();
 }
 function spawn(file,sha){
   if(!verifyHashSync(file,sha))throw Error('Enhanced Tasks integrity check failed. Rebuild the preview.');
@@ -118,7 +154,7 @@ function spawn(file,sha){
   const childEnv=proxyMod.applyConnectorStartupEnv({...process.env},proxyMod.toConnectorProxyConfig(currentProxy,sysProxy),originalProxyEnv);
   const child=require('node:child_process').spawn(file,['--stdio'],{stdio:['pipe','pipe','pipe'],windowsHide:true,env:childEnv});
   spawnedChildren.add(child);
-  const untrack=()=>spawnedChildren.delete(child);
+  const untrack=()=>{if(spawnedChildren.delete(child))computer.pause();};
   child.once('exit',untrack);
   child.once('error',untrack);
   child.stdin.on('error',()=>{});
@@ -240,7 +276,16 @@ function register(ipc, authorized) {
     const tab=pendingTab; pendingTab=undefined;
     const accountKey=host.account()||'';
     const consent=!!granted&&granted===accountKey;
-    return {...host.status(),accountKey,grantRevision,tab,registration:consent?registration:'waiting',consent,...(consent?activity.state():{})};
+    return {...host.status(),computer:computer.status(),accountKey,grantRevision,tab,registration:consent?registration:'waiting',consent,...(consent?activity.state():{})};
+  });
+  ipc.handleIpc('settings:enhanced-computer-session',(ev,arg)=>{
+    if(!guard(ev))return {ok:false,reason:'settings'};
+    if(arg?.enabled===false){
+      if(arg.accountKey!==host.account()||arg.grantRevision!==grantRevision)return {ok:false,reason:'account'};
+      return computer.stop();
+    }
+    if(arg?.enabled!==true||!ev.sender.isFocused())return {ok:false,reason:'focus'};
+    return computer.start(arg);
   });
   ipc.handleIpc('settings:enhanced-policy',async ev=>{
     if(!guard(ev)||!host||typeof host.policy!=='function') return null;
@@ -415,6 +460,7 @@ function register(ipc, authorized) {
     if(!guard(ev)||!host || typeof enabled!=='boolean')return false;
     const key=host.account();
     if(!enabled){
+      computer.stop();
       setGranted('');
       if(key){
         userDisconnected.add(key);
@@ -446,16 +492,18 @@ function ready(api) {
   const quit=()=>{
     if(isQuitting)return;
     isQuitting=true;
+    computer.pause();
     armExitWatchdog(2500);
     command('QUIT');
   };
   try {
     const icon=nativeImage.createFromPath(path.resolve(__dirname,'../assets/icon.png'));
     tray=new Tray(icon.resize({width:20,height:20}));
-    tray.setToolTip('Gemini Enhanced · Windows');
+    tray.setToolTip('Gemini Enhanced · 电脑控制：已关闭');
     tray.on('click',()=>command(host.mainWindow()?.isVisible()&&!host.mainWindow().isMinimized()?'HIDE':'SHOW'));
     tray.setContextMenu(Menu.buildFromTemplate([
       {label:'显示 Gemini Enhanced',click:()=>command('SHOW')},
+      {label:'立即停止并关闭电脑控制',click:()=>computer.stop()},
       {label:'Tasks · 本地任务',click:()=>open('tasks')},
       {label:'脚本管理',click:()=>open('userscripts')},
       {label:'重新加载',click:()=>command('RELOAD')},
@@ -519,19 +567,21 @@ function ready(api) {
     resumeReconnectTimer.unref?.();
   };
   const pm = electron.powerMonitor;
-  if (pm && typeof pm.on === 'function') {
-    pm.on('resume', scheduleResumeReconnect);
-    pm.on('unlock-screen', scheduleResumeReconnect);
-  }
+  // Windows may resume while the sign-in screen is still locked. Both
+  // conditions must clear before even a previously enabled account can arm.
+  const powerEvents={
+    'lock-screen':()=>{locked=true;computer.pause();},
+    'unlock-screen':()=>{locked=false;scheduleResumeReconnect();},
+    suspend:()=>{suspended=true;computer.pause();},
+    resume:()=>{suspended=false;scheduleResumeReconnect();},
+  };
+  for(const [event,handler] of Object.entries(powerEvents))pm?.on?.(event,handler);
   let cleanedUp = false;
   const cleanupUi = () => {
     if (cleanedUp) return;
     cleanedUp = true;
     if (resumeReconnectTimer) { clearTimeout(resumeReconnectTimer); resumeReconnectTimer = null; }
-    if (pm && typeof pm.removeListener === 'function') {
-      pm.removeListener('resume', scheduleResumeReconnect);
-      pm.removeListener('unlock-screen', scheduleResumeReconnect);
-    }
+    for(const [event,handler] of Object.entries(powerEvents))pm?.removeListener?.(event,handler);
     try { tray?.destroy(); } catch {}
     tray = null;
     try { manager.uninstall(); } catch {}
@@ -542,6 +592,7 @@ function ready(api) {
   app.on('before-quit',()=>{
     isQuitting=true;
     quitting=true;
+    computer.pause();
     if(autoTimer){clearTimeout(autoTimer);autoTimer=null;}
     if(resumeReconnectTimer){clearTimeout(resumeReconnectTimer);resumeReconnectTimer=null;}
     if(postTurnTimer){clearTimeout(postTurnTimer);postTurnTimer=null;}
@@ -568,6 +619,7 @@ function ready(api) {
     const win = host.mainWindow();
     const hidden = !!(win && !win.isDestroyed?.() && typeof win.isVisible === 'function' && !win.isVisible());
     const key = host.account();
+    if(key&&granted===key&&registration==='registered')void computer.restore();
     if (hidden && key && granted === key) {
       scheduleAutoConsent(15000);
       return;
@@ -657,4 +709,4 @@ function turn(enabled, phase) {
   turnWatchdog.unref?.();
   syncThrottlingState();
 }
-module.exports={turn,tool:msg=>{if(granted)activity.tool(msg)},nativeForced:()=>!process.argv.includes('--web-login'),boot,register,open,ready,menu,logs,crashes,stateDir,consented,notify,stream,spawn,hasTray:()=>!!tray};
+module.exports={computerRequest:computer.request,turn,tool:msg=>{if(granted)activity.tool(msg)},nativeForced:()=>!process.argv.includes('--web-login'),boot,register,open,ready,menu,logs,crashes,stateDir,consented,notify,stream,spawn,hasTray:()=>!!tray};

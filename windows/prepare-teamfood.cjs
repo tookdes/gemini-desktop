@@ -42,7 +42,15 @@ const changes=[
   ['wj="GeminiConnector.exe"','wj="EnhancedTasks.exe"'],
   ['r=go.spawn(t,i,{windowsHide:!0,stdio:"ignore"})',`r=${win}.spawn(t,"${taskHash}")`],
   ['function Jl(t,e,n=""){',`function Jl(t,e,n=""){if(!${win}.consented(n,!!t)){t="";e=0;n="";}`],
-  ['let n=e,i=n.cmd;',`let n=e,i=n.cmd;if(i==="TASK_STATE"){${win}.notify(n.status,n.account_key);return}if(i==="FILE_TOOL"){${win}.tool(n);return}`],
+  // Disable Google's persistent toggle, including HELLO and flag refresh.
+  ['function Dn(){let t=process.env.GEMINI_ENABLE_COMPUTER_USE;return t==="1"||t==="true"?!0:t==="0"||t==="false"?!1:Ru(te.ENABLE_COMPUTER_USE,!1)}','function Dn(){return !1}'],
+  ['...uM()?{computer_use_flag:!0}:{}',''],
+  ['Ue.write(_o({cmd:"SET_COMPUTER_USE_FLAG",computer_use_flag:uM()}))','void 0'],
+  ['return Zl({cmd:"SET_COMPUTER_USE_ENABLED",computerUseEnabled:t===!0,accountKey:e})','return {ok:!1,status:"FAILED_ACCESS_DENIED"}'],
+  ['Le.handleIpc("settings:set-computer-use-enabled",async(t,e,n)=>B(t,$)?{...await NF(e,n),...af(await pc())}:null)','Le.handleIpc("settings:set-computer-use-enabled",async()=>null)'],
+  ['function Zu(t=!0){Dv=!1;',`function Zu(t=!0){${win}.notify('waiting');Dv=!1;`],
+  ['let n=e,i=n.cmd;',`let n=e,i=n.cmd;if(i==="CUA_REQUEST"){void ${win}.computerRequest(n);return}if(i==="TASK_STATE"){${win}.notify(n.status,n.account_key);return}if(i==="FILE_TOOL"){${win}.tool(n);return}`],
+  ['...t.computerUseEnabled!==void 0?{computer_use_enabled:t.computerUseEnabled}:{}','...t.cua_request_id!==void 0?{cua_request_id:t.cua_request_id,cua_allow:t.cua_allow===true}:{}'],
   ['if(Ue){Ue.removeAllListeners();try{Ue.destroy()',`if(et&&Ue&&!Ue.destroyed)return;${win}.notify('waiting');if(Ue){Ue.removeAllListeners();Ue.on("error",()=>{});try{Ue.destroy()`],
   ['Ue=r,r.on("data"','zn&&(clearTimeout(zn),zn=null),Ue=r,r.on("data"'],
   ['function zh(t){let e=await wE(',`function zh(t){if(!gE())return {mounted:[],attached:[],connectorUnavailable:true};let e=await wE(`],
@@ -54,6 +62,7 @@ const changes=[
   ['Mg.onIpc(sQ,a),Mg.bindWindow(t)',`Mg.onIpc("enhanced:open",(ev,tab)=>{if(B(ev,r))${win}.open(tab)}),Mg.onIpc(sQ,a),Mg.bindWindow(t)`],
   ['Ok(vw),oG(ae)',`${win}.ready({command:vw,mainWindow:Wi,settings:()=>$?.webContents,chat:yi,account:fN,authorize:()=>{rl();Ig()},refreshToken:()=>{NQ()},disconnect:()=>{Jl("",0,"");nd();Ig()},folders:()=>zh(""),attach:(wc,key,folder)=>Q4(wc,key,folder,true),policy:()=>wE({cmd:"LIST_FOLDERS",chat:""}),setPolicy:p=>wE({cmd:"SET_SANDBOX_POLICY",command_sandbox:p.commandSandbox,restrict_file_tools:p.restrictFileTools,browser_tools:p.browserTools,browser_script_tools:p.browserScriptTools,use_antigravity_mcp:p.useAntigravityMcp,file_backups:p.fileBackups}),setProxy:p=>wE({cmd:"SET_PROXY",proxy_mode:p.mode,proxy_url:p.url,proxy_bypass:p.bypass}),listDevices:accountKey=>wE({cmd:"LIST_DEVICES",accountKey}),unregisterDevice:(id,surface,accountKey)=>wE({cmd:"UNREGISTER_DEVICE",device_id:id,target_surface:surface||0,accountKey}),reregisterDevice:accountKey=>wE({cmd:"REREGISTER_DEVICE",accountKey}),status:()=>{const c=tE();return {native:ae(),enabled:Mt(),authorized:gE(),bundled:c.bundled,running:c.running,connected:c.connected,localFlag:Ru(te.ENABLE_LOCAL_FILE_SYSTEM,true)===Ru(te.ENABLE_LOCAL_FILE_SYSTEM,false)?Ru(te.ENABLE_LOCAL_FILE_SYSTEM,false):null,mode:Vt(),active:!!Se()?.argoLib}}}),oG(ae)`],
   ['let o=t.id;if(n==="start"&&Cy.size>0)',`let o=t.id;if((n==="start"||n==="complete")&&t===yi())${win}.turn(i,n);if(n==="start"&&Cy.size>0)`],
+  ['mainWindow:Wi,settings:()=>$?.webContents,chat:yi,','mainWindow:Wi,computer:wE,settings:()=>$?.webContents,chat:yi,'],
   // Upstream d68db96: defer app.quit() re-entry out of prevented will-quit microtask.
   ['finally(()=>{clearTimeout(i),la(),W.app.quit()})','finally(()=>{clearTimeout(i),la(),setTimeout(()=>{W.app.quit()},0)})'],
   // Prevent evicting the main Gemini view after 5 minutes hidden to tray (keeps Tasks sessions alive).
@@ -80,6 +89,7 @@ const early=fs.readFileSync(path.join(__dirname,'early-preload.js'),'utf8');
 for(const name of ['preload.js','minichat/minichat_preload.js']) write(name,read(name)+'\n'+early);
 const settings='settings/settings_preload.js';
 const methods={getUserscripts:'get-userscripts',setUserscriptsConfig:'set-userscripts-config',reloadUserscripts:'reload-userscripts',openUserscriptsFolder:'open-userscripts-folder',readUserscript:'read-userscript',openUserscriptFile:'open-userscript-file',deleteUserscript:'delete-userscript',getEnhancedStatus:'enhanced-status',getPolicy:'enhanced-policy',setPolicy:'enhanced-set-policy',getProxy:'enhanced-get-proxy',setProxy:'enhanced-set-proxy',testProxy:'enhanced-test-proxy',getDevices:'enhanced-devices',unregisterDevice:'enhanced-unregister-device',reregisterDevice:'enhanced-reregister-device',setEnhancedTasks:'enhanced-tasks',runInventory:'enhanced-inventory',attachFolderToChat:'enhanced-attach',copyLocalDraft:'enhanced-copy'};
+methods.setComputerSession='enhanced-computer-session';
 const api=Object.entries(methods).map(([name,channel])=>`${name}:arg=>t.ipcRenderer.invoke('settings:${channel}',arg)`).join(',');
 const extra='fillInput:arg=>t.ipcRenderer.invoke(\'settings:enhanced-fill\',arg)';
 write(settings,patch(read(settings),'"settingsApi",{','"settingsApi",{'+api+','+extra+',onEnhancedTab:cb=>t.ipcRenderer.on("enhanced:tab",(_,tab)=>cb(tab)), '));
@@ -87,7 +97,7 @@ const settingsHtml='settings/settings.html';
 write(settingsHtml,patch(read(settingsHtml),'</body>','<script src="linux-settings-userscripts.js"></script><script src="windows-settings.js"></script></body>'));
 const top='top_bar/top_bar_preload.js';
 write(top,read(top)+'\n'+fs.readFileSync(path.join(__dirname,'topbar.js'),'utf8'));
-for(const name of ['windows.cjs','proxy.cjs','task-bridge.cjs','task-mode.js','enhance.cjs','windows-settings.js']) {
+for(const name of ['windows.cjs','computer-use.cjs','proxy.cjs','task-bridge.cjs','task-mode.js','enhance.cjs','windows-settings.js']) {
   const from=path.join(__dirname,name);
   const code=fs.readFileSync(from,'utf8');
   write(name==='windows-settings.js'?'settings/'+name:name,name==='windows.cjs'?patch(code,'__INVENTORY_HASH__',taskHash):code);

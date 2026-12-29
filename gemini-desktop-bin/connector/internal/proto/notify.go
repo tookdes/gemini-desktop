@@ -42,6 +42,7 @@ const (
 	CapabilityCoreF              int32 = 506
 	CapabilityCoreG              int32 = 524
 	CapabilityPythonTool         int32 = 471 // CAPABILITY_CLIENT_PYTHON_TOOL
+	CapabilityComputerUse        int32 = 492 // CAPABILITY_CLIENT_CUA_VISUAL_TOOLS
 	CapabilityFullFSAccess       int32 = 497 // CAPABILITY_JANUS_FULL_FS_ACCESS
 	CapabilityNetworkNever       int32 = 503 // when --network_access=never
 	CapabilityVMCoexistence      int32 = 559 // when --enable_vm_coexistence

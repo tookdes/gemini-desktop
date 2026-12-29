@@ -10,7 +10,7 @@ from pathlib import Path
 def run(test, reports):
     # Test exactly the current runtime and resources, never an older smoke copy.
     shutil.copytree(OUT, test)
-    for name in ('smoke.cjs', 'task-mode.smoke.cjs', 'batch-delete.smoke.cjs', 'task-thinking.smoke.cjs'):
+    for name in ('smoke.cjs', 'task-mode.smoke.cjs', 'batch-delete.smoke.cjs', 'task-thinking.smoke.cjs', 'computer-use.smoke.cjs'):
         shutil.copyfile(WIN / name, test / name)
     src = test / 'resources' / 'app' / 'src'
     main = src / 'main.js'
@@ -32,13 +32,21 @@ def run(test, reports):
             %s;
             await new Promise(r=>setTimeout(r,350));
             const second = await %s({cmd:'HELLO'});
+            const rpc = %s;
+            const status = await rpc({cmd:'CUA_STATUS'});
+            const denied = await rpc({cmd:'CUA_START',accountKey:'smoke-no-account'});
+            const deniedMcp = await rpc({cmd:'CUA_START_MCP',accountKey:'smoke-no-account'});
+            const stale = await rpc({cmd:'CUA_DECIDE',accountKey:'smoke-no-account',cua_request_id:'stale',cua_allow:false});
+            const off = await rpc({cmd:'CUA_STOP'});
+            if (!status?.ok || status.cua_enabled!==false || status.cua_active!==false || status.expires_at!==0 ||
+                denied?.ok!==false || deniedMcp?.ok!==false || deniedMcp.cua_enabled!==false || stale?.ok!==false || !off?.ok || off.cua_enabled!==false) return 'unexpected-computer-use-state';
             return reply?.ok && second?.ok && first===%s ? 'connected' : 'no-reply';
           }
         }
         return 'timeout';
       } finally {%s()}
     };
-    ''' % (auth, start, spawn_fn, status, status, pid_fn, request, conn_fn, request, pid_fn, stop)).encode()
+    ''' % (auth, start, spawn_fn, status, status, pid_fn, request, conn_fn, request, request, pid_fn, stop)).encode()
     source = main.read_bytes()
     gate = b'function kQ(){if(he)return;' if teamfood else b'function y9(){if(me)return;'
     assert source.count(gate) == 1, gate

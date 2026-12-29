@@ -16,6 +16,71 @@
     };
     waitForTab=setInterval(trySelect,60);
   }
+  const computerErrors={
+    shortcut:'急停键注册失败。请释放 Ctrl+Alt+F10 或 Ctrl+Alt+Shift+F10 后重试。',
+    focus:'请先将任务设置窗口切到前台，再点击开启。',
+    settings:'请重新打开任务设置后再试。',
+    busy:'上一次电脑控制尚未结束，请稍后重试。',
+    disconnected:'请先连接并注册本机任务。',
+    registration:'本机设备注册失败。请检查网络或重新注册本机，连接恢复后会重试。',
+    route:'无法核对当前对话，已停止这次操作。请在主窗口打开对应对话。',
+    account:'当前账号已更改，请重新确认后再试。',
+    dialog:'无法显示系统授权窗口，请重启 Gemini 后再试。',
+    declined:'未授权。开启时请勾选风险确认并选择开启方式。',
+    cancelled:'授权已取消或连接发生变化。',
+    storage:'无法在本机保存开关，已停止电脑控制。请检查 Windows 用户数据目录权限。',
+    forget:'本次已停止，但未能清除保存的开关。重启前请检查用户数据目录中的 computer-use 文件夹。',
+    unavailable:'Windows 未允许电脑控制，请以普通用户权限运行 Gemini。',
+    connector:'本机任务连接器未能开启电脑控制，请检查连接后重试。',
+  };
+  function renderComputer(s,anchor){
+    let card=el('ge-computer');
+    if(!card){
+      card=document.createElement('section');card.id='ge-computer';
+      for(const tag of ['strong','p','button','small'])card.append(document.createElement(tag));
+      const [,,button,result]=card.children;
+      button.type='button';button.id='ge-computer-toggle';
+      button.setAttribute('role','switch');button.setAttribute('aria-label','电脑控制');
+      result.setAttribute('role','status');
+      button.addEventListener('click',async event=>{
+        if(!event.isTrusted||button.disabled)return;
+        button.disabled=true;result.textContent='';
+        try{
+          const reply=await api.setComputerSession(card.request);
+          if(reply!==true&&!reply?.ok)result.textContent=computerErrors[reply?.reason]||'未开启，请退出并重新启动 Gemini 后重试。';
+        }catch{result.textContent='无法联系主程序，请重新打开设置后重试。';}
+        await refresh();
+      });
+      anchor.after(card);
+    }
+    const [title,detail,button,result]=card.children;
+    const c=s.computer||{};
+    const hint=c.shortcut?`急停：${c.shortcut}。`:'急停：Ctrl+Alt+F10，备用 Ctrl+Alt+Shift+F10。';
+    detail.textContent=`按账号保存，开启时确认一次。不限时，重启后自动恢复。切换对话会解除原窗口绑定。目标窗口截图和控件信息会发给 Gemini。${hint}`;
+    if(c.enabled&&c.ready){
+      const registration={
+        pending:c.retried?'本机未收到电脑控制请求，正在补注册一次。':'本机已授权，正在向 Google 注册电脑控制。请稍候再发任务。',
+        submitted:'含电脑控制（492）的注册请求已成功，但 Google 未返回能力列表。',
+        confirmed:'Google 的设备注册回执包含电脑控制（492）。',
+        missing:'Google 返回的设备能力列表中没有电脑控制（492）。请在下方点「重新注册本机」。',
+      };
+      let note=registration[c.registration]||'';
+      if(c.bound)note+=' 已收到电脑控制请求。';
+      else if(c.mcp)note+=c.listed?' 已在 MCP 工具列表中列出 gemini_desktop_control，尚未收到控制请求。':' 本次已开启内置 MCP。请让 Gemini 用 list_mcp 查询 gemini_desktop_control。';
+      else if(c.noRequest||c.retried)note+=' 本轮未收到电脑控制请求。若 Gemini 看不到原生工具，可关闭后改选「开启（含 MCP）」。';
+      else if(['submitted','confirmed'].includes(c.registration))note+=' 尚未收到电脑控制请求。';
+      result.textContent=note;
+    }else if(c.lastError&&computerErrors[c.lastError])result.textContent=computerErrors[c.lastError];
+    else if(c.enabled||card.wasEnabled)result.textContent='';
+    card.wasEnabled=!!c.enabled;
+    card.request={enabled:!c.enabled,accountKey:s.accountKey,grantRevision:s.grantRevision};
+    const mode=c.ready?(c.mcp?'含 MCP · ':'仅原生 · '):'';
+    title.textContent='电脑控制'+(c.enabled?' · '+mode+c.phase:c.available?'':' · 请先连接并注册本机任务');
+    button.disabled=!c.enabled&&!c.available;
+    button.textContent=c.enabled?'已开启':'已关闭';
+    button.setAttribute('aria-checked',String(!!c.enabled));
+    button.dataset.stop=String(!!c.enabled);
+  }
   function render(s) {
     const pane=el('pane-tasks');
     if(!pane || !s)return;
@@ -122,6 +187,7 @@
     if(typeof el('ge-devices-card')?._onStatus==='function'){
       el('ge-devices-card')._onStatus(s);
     }
+    renderComputer(s,box);
     let title,detail;
     const live=lastSnapshot?.connectorAvailable===true && s.connected && s.authorized;
     const ready=live && lastSnapshot.taskSandboxAvailable===true;
@@ -633,11 +699,18 @@
     const style=document.createElement('style');
     style.textContent=`
       .backdrop{padding:0}.modal-card{width:100%;height:100%;max-width:none;max-height:none;border:0;border-radius:0}
-      #backup-alert-setting-item,#tasks-sandbox-warning-item{display:none!important}
+      #computer-use-setting-item,#backup-alert-setting-item,#tasks-sandbox-warning-item{display:none!important}
+      #ge-computer{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:4px 12px}
+      #ge-computer p,#ge-computer small{grid-column:1/-1;overflow-wrap:anywhere;font-size:.9em;opacity:.9}
+      #ge-computer-toggle{grid-column:2;grid-row:1;display:inline-flex;align-items:center;gap:8px;background:none;color:inherit;border:0;padding:5px 2px;cursor:pointer;font:inherit}
+      #ge-computer-toggle::before{content:'';width:38px;height:22px;border-radius:12px;background:radial-gradient(circle at 11px 11px,#fff 7px,transparent 8px),#73777f}
+      #ge-computer-toggle[aria-checked=true]::before{background:radial-gradient(circle at 27px 11px,#fff 7px,transparent 8px),#1967d2}
+      #ge-computer small:not(:empty){display:block;margin-top:8px;line-height:1.5}
+      #ge-computer-toggle:disabled{opacity:.5;cursor:default}
       #ge-connect:not([hidden]){display:block;background:#a8c7fa;color:#062e6f;border:0;border-radius:24px;padding:9px 18px;margin-top:12px;font:500 14px var(--font-family);cursor:pointer}
       #ge-connect:disabled{opacity:.5}#ge-connect[data-disconnect=true]{color:var(--text-primary);background:transparent;border:1px solid var(--card-border)}
       .tab-content>*{max-width:920px}.sidebar{overflow-y:auto}
-      #ge-task-card{border:1px solid var(--card-border);background:color-mix(in srgb,#4285f4 7%,transparent);padding:15px 18px;margin:12px 0 18px;border-radius:16px;line-height:1.55}
+      #ge-computer,#ge-task-card{border:1px solid var(--card-border);background:color-mix(in srgb,#4285f4 7%,transparent);padding:15px 18px;margin:12px 0 18px;border-radius:16px;line-height:1.55}
       #ge-task-card strong{display:flex;align-items:center;gap:8px;font-size:15px;font-weight:600}
       #ge-task-card strong:before{content:'';height:9px;width:9px;flex:none;border-radius:50%;background:#e09c25}
       #ge-task-card[data-live=true] strong:before{background:#21966b}

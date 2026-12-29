@@ -1,15 +1,16 @@
 // @name Hide Suggestions & Chat Mode
 // @name:zh-CN 隐藏推荐开场白与 Chat 模式
 // @name:zh-TW 隱藏推薦開場白與 Chat 模式
-// @description Hide the suggested prompt chips below the input and the Chat mode option in the model picker. Hiding only; never clicks or sends.
-// @description:zh-CN 隐藏输入框下方的推荐开场白，以及模型选择器里的 Chat 模式选项。只隐藏，不点击、不发送。
-// @description:zh-TW 隱藏輸入框下方的推薦開場白，以及模型選擇器裡的 Chat 模式選項。只隱藏，不點擊、不傳送。
-// @target main
+// @description Hide the Share screen button. In the main window, also hide suggested prompts and the Chat mode option. Does not change capture permissions.
+// @description:zh-CN 隐藏输入栏的「共享屏幕」按钮，在主窗口同时隐藏推荐开场白和模型选择器里的 Chat 模式。不更改窗口捕获权限。
+// @description:zh-TW 隱藏輸入列的「分享螢幕」按鈕，在主視窗同時隱藏建議提示和模型選擇器裡的 Chat 模式。不變更視窗擷取權限。
+// @target all
 
 return (() => {
   'use strict';
   if (window.top !== window) return;
 
+  const miniChat = typeof geminiUserscript !== 'undefined' && geminiUserscript?.surface === 'minichat';
   const STYLE_ID = 'ge-hide-suggestions-style';
   const MARK_ATTR = 'data-ge-hide-suggestions';
   const INTERACTIVE_SELECTOR = 'button,[role="button"],[role="menuitem"],[role="option"],[role="radio"]';
@@ -20,7 +21,9 @@ return (() => {
     if (document.getElementById(STYLE_ID)) return;
     const style = document.createElement('style');
     style.id = STYLE_ID;
-    style.textContent = `
+    // Keep the host as the auto-allow widget's anchor, but remove its layout slot.
+    style.textContent = 'share-screen-button { display: none !important; }';
+    if (!miniChat) style.textContent += `
       .zero-state-container,
       .zero-state-block-container,
       .discovery-inline-banner,
@@ -85,6 +88,7 @@ return (() => {
   }
 
   ensureStyle();
+  if (miniChat) return () => document.getElementById(STYLE_ID)?.remove();
   hideChatOptions(document);
 
   const pendingRoots = new Set();

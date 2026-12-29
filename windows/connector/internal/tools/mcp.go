@@ -290,8 +290,8 @@ func (m *McpManager) reloadConfig() map[string]McpServerConfig {
 	next := make(map[string]McpServerConfig, len(cfg.Servers))
 	for name, srv := range cfg.Servers {
 		name = strings.TrimSpace(name)
-		if name == "" {
-			continue
+		if name == "" || isDesktopServer(name) {
+			continue // reserved for the in-process, session-authorized provider
 		}
 		next[name] = srv
 	}

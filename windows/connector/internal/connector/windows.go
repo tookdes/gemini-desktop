@@ -1,14 +1,9 @@
 // SPDX-License-Identifier: MIT
 package connector
 
-// Windows file-restricted connector wiring.
-//
-// This file replaces the Linux app.go + monitor.go entry points for the Windows
-// build. It intentionally advertises and runs only the real, file-scoped
-// capabilities of the tools.FolderStore / tools.Dispatcher pair: no remote
-// command, no Python, no browser automation, no MCP, and no reading of any
-// on-disk credentials. The Bearer token is fed exclusively through the IPC
-// TOKEN message into the shared TokenSink.
+// Windows connector wiring. File, command, browser and visual tools have
+// separate policies. Only the shell may restore a saved switch; this process
+// accepts live grants and bearer tokens solely over inherited IPC.
 //
 // Nothing here logs tokens, account keys, device IDs, or user file paths.
 
@@ -28,6 +23,7 @@ import (
 	"sync"
 	"time"
 
+	"gemini-connector/internal/cua"
 	"gemini-connector/internal/ipc"
 	"gemini-connector/internal/proto"
 	"gemini-connector/internal/rpc"
@@ -49,8 +45,9 @@ type windowsConnector struct {
 	log        *log.Logger
 	deviceName string
 
-	devMu    sync.Mutex
-	deviceID string
+	devMu        sync.Mutex
+	deviceID     string
+	registerGate chan struct{} // order automatic and manual capability updates
 
 	tokens        *TokenSink
 	folders       *tools.FolderStore
@@ -66,6 +63,7 @@ type windowsConnector struct {
 	registrar     *DeviceRegistrar
 	sessions      *SessionManager
 	monitor       *windowsMonitor
+	computerUse   computerUse
 	ipcServer     *ipc.Server
 }
 
@@ -104,10 +102,11 @@ func RunWindows(ctx context.Context, stateDir string, logger *log.Logger) error 
 
 func newWindowsConnector(stateDir string, logger *log.Logger) (*windowsConnector, error) {
 	w := &windowsConnector{
-		stateDir:   stateDir,
-		log:        logger,
-		deviceName: windowsDeviceName(),
-		tokens:     NewTokenSink(logger),
+		stateDir:     stateDir,
+		log:          logger,
+		deviceName:   windowsDeviceName(),
+		tokens:       NewTokenSink(logger),
+		registerGate: make(chan struct{}, 1),
 	}
 
 	// Persisted device identity (not a credential). The shell may override it via HELLO.
@@ -208,7 +207,20 @@ func newWindowsConnector(stateDir string, logger *log.Logger) (*windowsConnector
 
 	opener := newWindowsStreamOpener(rpcClient.ExecuteRemoteTools, rpcClient.Close, nil, logger)
 
+	w.computerUse = computerUse{
+		tokens: w.tokens, logger: logger, newBackend: cua.NewWindowsBackend,
+		request: func(id, account, chat, action string) bool {
+			return w.ipcServer != nil && w.ipcServer.RequestCUA(id, account, chat, action)
+		},
+		changed: func() {
+			// Advertise immediately without cancelling unrelated running tasks.
+			w.registrar.TriggerImmediate("computer_use_changed")
+		},
+	}
+	w.dispatcher.ComputerUse = w.computerUse.execute
+	w.dispatcher.DesktopMCP = &w.computerUse
 	w.sessions = NewSessionManager(SessionManagerConfig{
+		SensitiveTools: &w.computerUse,
 		Opener:         opener.Open,
 		DeviceID:       w.getDeviceID,
 		AuthState:      w.tokens.State,
@@ -272,6 +284,7 @@ func newWindowsConnector(stateDir string, logger *log.Logger) (*windowsConnector
 			}
 		},
 		func(accountKey string, _ uint64) {
+			w.computerUse.stop()
 			if w.mcp != nil {
 				w.mcp.CloseAll()
 			}
@@ -310,6 +323,9 @@ func newWindowsConnector(stateDir string, logger *log.Logger) (*windowsConnector
 		},
 		OnClearAccount: func(accountKey string) bool {
 			wasActive := w.tokens.AccountKey() == accountKey
+			if wasActive {
+				w.computerUse.stop()
+			}
 			w.tokens.ClearAccount(accountKey)
 			if sessMgr != nil {
 				sessMgr.AbortAccountAndWait(accountKey)
@@ -411,6 +427,7 @@ func newWindowsConnector(stateDir string, logger *log.Logger) (*windowsConnector
 			if !changed {
 				return nil
 			}
+			w.computerUse.stop()
 			if dt, ok := http.DefaultTransport.(*http.Transport); ok {
 				dt.CloseIdleConnections()
 			}
@@ -439,6 +456,7 @@ func newWindowsConnector(stateDir string, logger *log.Logger) (*windowsConnector
 		return nil, fmt.Errorf("windows connector: init ipc: %w", err)
 	}
 	w.ipcServer = srv
+	srv.OnCUA = w.computerUse.command
 	w.dispatcher.OnResultDetail = srv.NotifyToolDetail
 
 	return w, nil
@@ -514,6 +532,7 @@ func (w *windowsConnector) run(ctx context.Context) error {
 
 	w.log.Printf("[connector] Windows connector ready on inherited stdio.")
 	err := w.ipcServer.Serve(runCtx)
+	w.computerUse.stop()
 	cancel()
 	<-reconcileStop
 	if w.sessions != nil {
@@ -549,6 +568,17 @@ func (w *windowsConnector) registerDeviceOnce(ctx context.Context) error {
 		}
 	}
 	owner := ctx.Value(deviceAuthKey{}).(deviceAuth)
+	// A manual registration may overlap a grant change. Serialize the RPCs
+	// and build capabilities AFTER taking the gate, never under the grant lock.
+	select {
+	case w.registerGate <- struct{}{}:
+		defer func() { <-w.registerGate }()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	devID := w.getDeviceID()
 	if devID == "" {
 		return errors.New("cannot register device: device_id is empty")
@@ -559,6 +589,7 @@ func (w *windowsConnector) registerDeviceOnce(ctx context.Context) error {
 	browserTools := browserEnabled && w.browser.Available()
 	browserScripts := browserTools && w.browser.ScriptsEnabled()
 	caps := BuildCapabilities(windowsNetworkPolicy(), false, false, fullFS, pythonTool, browserTools, browserScripts)
+	caps, grant := w.computerUse.capabilities(caps, owner)
 	if w.folders.ActiveAccountKey() != owner.accountKey {
 		return errDeviceAccountChanged
 	}
@@ -572,10 +603,11 @@ func (w *windowsConnector) registerDeviceOnce(ctx context.Context) error {
 		caps,
 		time.Now(),
 	)
-	_, err := w.rpcClient.RegisterDevice(ctx, req)
-	if w.tokens.AcctSeq() != owner.acctSeq {
+	resp, err := w.rpcClient.RegisterDevice(ctx, req)
+	if w.tokens.AcctSeq() != owner.acctSeq || w.getDeviceID() != devID {
 		return errDeviceAccountChanged
 	}
+	w.computerUse.registered(grant, devID, resp, err)
 	if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) && !rpc.IsAuthError(err) {
 		w.rpcClient.Close()
 	}
@@ -855,6 +887,7 @@ func (w *windowsConnector) notifyStatus(status, accountKey string) {
 }
 
 func (w *windowsConnector) handleEnvChange(reason string) {
+	w.computerUse.stop()
 	if w.rpcClient != nil {
 		w.rpcClient.Close()
 	}
