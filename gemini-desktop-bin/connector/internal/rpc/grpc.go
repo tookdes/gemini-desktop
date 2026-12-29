@@ -152,8 +152,11 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 }
 
 const (
-	http2SendPingTimeout = 20 * time.Second
+	// Stay above Google gRPC's 5m minimum interval for pings without data to avoid ENHANCE_YOUR_CALM too_many_pings.
+	http2SendPingTimeout = 310 * time.Second
 	http2PingTimeout     = 15 * time.Second
+	// Exceed the 4m RegisterDevice heartbeat so the pooled HTTP/2 connection stays warm for new turns.
+	http2IdleConnTimeout = 5 * time.Minute
 )
 
 func buildHTTPClient(scheme string, tlsCfg *tls.Config) *http.Client {
@@ -187,7 +190,7 @@ func buildHTTPClient(scheme string, tlsCfg *tls.Config) *http.Client {
 				Timeout:   15 * time.Second,
 				KeepAlive: 30 * time.Second,
 			}).DialContext,
-			IdleConnTimeout:     90 * time.Second,
+			IdleConnTimeout:     http2IdleConnTimeout,
 			TLSHandshakeTimeout: 10 * time.Second,
 		}
 	}

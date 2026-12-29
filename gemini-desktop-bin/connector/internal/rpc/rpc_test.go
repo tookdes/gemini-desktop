@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"sync"
 	"testing"
+	"time"
 
 	"gemini-connector/internal/proto"
 )
@@ -295,8 +296,14 @@ func TestClientConfiguresHTTP2Keepalive(t *testing.T) {
 			if tr.HTTP2.SendPingTimeout != http2SendPingTimeout {
 				t.Fatalf("SendPingTimeout = %v, want %v", tr.HTTP2.SendPingTimeout, http2SendPingTimeout)
 			}
+			if tr.HTTP2.SendPingTimeout < 5*time.Minute {
+				t.Fatalf("SendPingTimeout = %v, want >= 5m to avoid gRPC too_many_pings", tr.HTTP2.SendPingTimeout)
+			}
 			if tr.HTTP2.PingTimeout != http2PingTimeout {
 				t.Fatalf("PingTimeout = %v, want %v", tr.HTTP2.PingTimeout, http2PingTimeout)
+			}
+			if !tc.insecure && tr.IdleConnTimeout < 5*time.Minute {
+				t.Fatalf("IdleConnTimeout = %v, want >= 5m to keep HTTP/2 warm across heartbeats", tr.IdleConnTimeout)
 			}
 		})
 	}

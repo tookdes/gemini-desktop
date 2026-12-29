@@ -14,7 +14,8 @@ const (
 	AppVersion = "1.8.0"
 
 	defaultRegisterDebounce  = 2 * time.Second
-	defaultRegisterHeartbeat = 600 * time.Second
+	// Stay below Gemini Web's 5m online status threshold and keep the pooled HTTP/2 connection warm.
+	defaultRegisterHeartbeat = 240 * time.Second
 	defaultRetryBase         = 2 * time.Second
 	defaultRetryMax          = 60 * time.Second
 )
@@ -136,7 +137,7 @@ type RegistrarConfig struct {
 	Logger           *log.Logger
 }
 
-// NewDeviceRegistrar constructs a DeviceRegistrar with 1.24.6 default timings (2s debounce, 600s heartbeat).
+// NewDeviceRegistrar constructs a DeviceRegistrar with default timings (2s debounce, 240s heartbeat).
 func NewDeviceRegistrar(cfg RegistrarConfig) *DeviceRegistrar {
 	debounce := cfg.Debounce
 	if debounce <= 0 {
