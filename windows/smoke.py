@@ -10,7 +10,8 @@ from pathlib import Path
 def run(test, reports):
     # Test exactly the current runtime and resources, never an older smoke copy.
     shutil.copytree(OUT, test)
-    for name in ('smoke.cjs', 'task-mode.smoke.cjs', 'batch-delete.smoke.cjs', 'task-thinking.smoke.cjs', 'computer-use.smoke.cjs'):
+    for name in ('smoke.cjs', 'task-mode.smoke.cjs', 'batch-delete.smoke.cjs', 'task-thinking.smoke.cjs',
+                 'continue-task.smoke.cjs', 'computer-use.smoke.cjs'):
         shutil.copyfile(WIN / name, test / name)
     src = test / 'resources' / 'app' / 'src'
     main = src / 'main.js'

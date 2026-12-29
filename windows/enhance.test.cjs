@@ -17,6 +17,7 @@ const SILENT = {log() {}, warn() {}, error() {}};
 const BUILTIN_FILES = {
   'wide-chat.js': '// @name Full-Width Chat\n// @name:zh-CN 聊天界面全宽显示\nconsole.log("wide");\n',
   'export-chat.js': '// @name Export Conversation\n// @name:zh-CN 导出对话\nconsole.log("export");\n',
+  'continue-in-new-task.js': '// @name Continue in New Task\n// @target main\n',
   'task-thinking-level.js': '// @name Task Thinking Level\n// @run-at document-start\nwindow.early = true;\n',
   'focus-input-after-voice.js': '// @name Focus Input After Voice\n// @target all\n',
   'default-tasks-mode.js': '// @name Default to Tasks Mode\n// @target all\n',
@@ -221,6 +222,7 @@ test('buildContextMenuItems returns a Chinese submenu reflecting builtin state',
   const byFile = new Map(snapshot.builtins.map(b => [b.filename, b.enabled]));
   assert.equal(byFile.get('wide-chat.js'), true);
   assert.equal(byFile.get('export-chat.js'), true);
+  assert.equal(byFile.get('continue-in-new-task.js'), false);
   assert.equal(byFile.get('auto-allow-actions.js'), false);
   assert.equal(byFile.get('default-tasks-mode.js'), false);
   assert.equal(byFile.get('task-thinking-level.js'), false);
@@ -252,6 +254,11 @@ test('buildContextMenuItems returns a Chinese submenu reflecting builtin state',
   assert.ok(labels.includes('打开开发者工具'));
   assert.ok(labels.includes('刷新页面'));
 
+  const handoff = submenu.find(i => i.label === '带记录新开任务');
+  assert.equal(handoff.type, 'checkbox');
+  assert.equal(handoff.checked, false);
+  handoff.click({checked: true});
+  assert.ok(await waitFor(() => manager.getConfig().enabledBuiltins.includes('continue-in-new-task.js')));
   const thinking = submenu.find(i => i.label?.startsWith('任务模式思考程度'));
   assert.equal(thinking.type, 'checkbox');
   assert.equal(thinking.checked, false);

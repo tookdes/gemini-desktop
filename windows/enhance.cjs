@@ -40,6 +40,12 @@ const BUILTIN_SCRIPTS = [
     labels: {zh: '导出对话', en: 'Export Conversation'},
   },
   {
+    filename: 'continue-in-new-task.js',
+    match: /continue[-_]?in[-_]?new[-_]?task/i,
+    defaultEnabled: false,
+    labels: {zh: '带记录新开任务', en: 'Continue in New Task'},
+  },
+  {
     filename: 'auto-allow-actions.js',
     match: /auto[-_]?allow/i,
     defaultEnabled: false,

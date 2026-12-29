@@ -51,6 +51,8 @@ module.exports = async function checkThinking(js, until) {
           await view.webContents.loadURL(origin + route);
           const [early, levels] = await view.webContents.executeJavaScript('Promise.all([window.startedEarly, window.firstCatalog])');
           assert.equal(early, enabled, `early injection on ${route}`);
+          const epoch = await view.webContents.executeJavaScript(`typeof window.geTaskHandoffEpoch === 'function' ? window.geTaskHandoffEpoch() : 'absent'`);
+          assert.equal(epoch, route === '/mini' ? 'absent' : null, 'no authorization for auxiliary views');
           assert.equal(levels, enabled ? 3 : 1, `first catalog on ${route}`);
           counts.push(levels);
         }

@@ -3,7 +3,10 @@
 ;(() => {
   if (window !== window.top || location.origin !== 'https://gemini.google.com') return;
   try {
-    const {ipcRenderer, webFrame} = require('electron');
+    const {ipcRenderer, webFrame, contextBridge} = require('electron');
+    if (/^\/(?:u\/\d+\/)?app(?:\/|$)/.test(location.pathname)) {
+      contextBridge.exposeInMainWorld('geTaskHandoffEpoch', () => ipcRenderer.sendSync('enhanced:task-handoff-epoch'));
+    }
     const code = ipcRenderer.sendSync('enhanced:early-scripts');
     if (code) webFrame.executeJavaScript(code).catch(() => {});
   } catch {

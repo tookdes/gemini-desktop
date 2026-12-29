@@ -128,8 +128,30 @@ async function verifyHashAsync(file, expectedSha){
 }
 // Grant changes invalidate pending device responses, including A -> B -> A.
 let grantRevision=0;
+// A read-only continuity check for the optional same-document task handoff.
+// Never expose the native account key, an IPC handle or a durable identifier.
+let handoffEpoch=null;
+function onHandoffEpoch(event){
+  let value=null;
+  try {
+    const wc=event.sender, frame=event.senderFrame;
+    if(!wc || wc!==host?.chat?.() || wc.isDestroyed() || !frame || frame!==wc.mainFrame ||
+       frame.url!==wc.getURL() || bridge.chatKey(frame.url)===null || /[?#]/.test(frame.url))return;
+    const s=host.status();
+    if(isQuitting || locked || suspended || !granted || host.account()!==granted || registration!=='registered' ||
+       !s.native || s.mode!==9 || !s.enabled || !s.authorized || !s.connected || spawnedChildren.size!==1){
+      handoffEpoch=null;
+      return;
+    }
+    if(manager.isSafeMode() || !manager.getConfig().enabledBuiltins.includes('continue-in-new-task.js'))return;
+    value=handoffEpoch??=crypto.randomUUID();
+  } catch {} finally {
+    event.returnValue=value;
+  }
+}
 function setGranted(key){
   if(key!==granted){
+    handoffEpoch=null;
     computer.pause();
     grantRevision++;
     granted=key;
@@ -145,7 +167,10 @@ function consented(key,present){
 function notify(status,accountKey){
   if(accountKey && (accountKey!==granted || (host && accountKey!==host.account())))return;
   if(['registered','registration-failed','waiting'].includes(status)) registration=status;
-  if(status==='waiting'||status==='registration-failed')computer.pause(status==='registration-failed'?'registration':undefined);
+  if(status==='waiting'||status==='registration-failed'){
+    handoffEpoch=null;
+    computer.pause(status==='registration-failed'?'registration':undefined);
+  }
   if(status==='registered')void computer.restore();
 }
 function spawn(file,sha){
@@ -153,8 +178,9 @@ function spawn(file,sha){
   const sysProxy=proxyMod.readWindowsSystemProxy();
   const childEnv=proxyMod.applyConnectorStartupEnv({...process.env},proxyMod.toConnectorProxyConfig(currentProxy,sysProxy),originalProxyEnv);
   const child=require('node:child_process').spawn(file,['--stdio'],{stdio:['pipe','pipe','pipe'],windowsHide:true,env:childEnv});
+  handoffEpoch=null;
   spawnedChildren.add(child);
-  const untrack=()=>{if(spawnedChildren.delete(child))computer.pause();};
+  const untrack=()=>{if(spawnedChildren.delete(child)){handoffEpoch=null;computer.pause();}};
   child.once('exit',untrack);
   child.once('error',untrack);
   child.stdin.on('error',()=>{});
@@ -488,6 +514,7 @@ function menu(wc,params) {
 }
 function ready(api) {
   host=api;
+  electron.ipcMain?.on('enhanced:task-handoff-epoch',onHandoffEpoch);
   const command=cmd=>host.command({cmd});
   const quit=()=>{
     if(isQuitting)return;
@@ -570,9 +597,9 @@ function ready(api) {
   // Windows may resume while the sign-in screen is still locked. Both
   // conditions must clear before even a previously enabled account can arm.
   const powerEvents={
-    'lock-screen':()=>{locked=true;computer.pause();},
+    'lock-screen':()=>{locked=true;handoffEpoch=null;computer.pause();},
     'unlock-screen':()=>{locked=false;scheduleResumeReconnect();},
-    suspend:()=>{suspended=true;computer.pause();},
+    suspend:()=>{suspended=true;handoffEpoch=null;computer.pause();},
     resume:()=>{suspended=false;scheduleResumeReconnect();},
   };
   for(const [event,handler] of Object.entries(powerEvents))pm?.on?.(event,handler);
@@ -580,6 +607,7 @@ function ready(api) {
   const cleanupUi = () => {
     if (cleanedUp) return;
     cleanedUp = true;
+    electron.ipcMain?.removeListener('enhanced:task-handoff-epoch',onHandoffEpoch);
     if (resumeReconnectTimer) { clearTimeout(resumeReconnectTimer); resumeReconnectTimer = null; }
     for(const [event,handler] of Object.entries(powerEvents))pm?.removeListener?.(event,handler);
     try { tray?.destroy(); } catch {}

@@ -89,11 +89,15 @@ async function run(){
   if (result.config.includes('focus-input-after-voice.js')) throw Error('Voice focus must be opt-in');
   if (result.config.includes('batch-delete-chats.js')) throw Error('Batch delete must be opt-in');
   if (result.config.includes('task-thinking-level.js')) throw Error('Task thinking must be opt-in');
+  if (result.config.includes('continue-in-new-task.js') || !await js(`window.settingsApi.getUserscripts().then(r=>r.scripts.some(s=>s.id==='builtin:continue-in-new-task.js' && !s.enabled))`))
+    throw Error('Continue in New Task must be present and opt-in');
   result.thinkingLevels = await require('./task-thinking.smoke.cjs')(js, until);
   save();
   result.taskMode = await require('./task-mode.smoke.cjs')();
   save();
   result.batchDelete = await require('./batch-delete.smoke.cjs')();
+  save();
+  result.continueTask=await require('./continue-task.smoke.cjs')(until);
   save();
   result.computerPrompt=await probeComputerPrompt();
   result.desktopLaunchCard=await require('./computer-use.smoke.cjs')(until);
@@ -105,6 +109,7 @@ async function run(){
     result.scripts.active === 'pane-userscripts' && result.status?.active && !result.status?.native &&
     result.status?.bundled && result.status?.enabled &&
     ['export-chat.js', 'wide-chat.js', 'hide-suggestions.js'].every(name => result.config.includes(name)) &&
+    result.continueTask?.sends === 0 && result.continueTask?.uploads === 1 &&
     result.taskMode?.sends === 0 && result.taskMode?.submits === 0 &&
     result.batchDelete?.nativeDeletes === 2 && result.batchDelete?.sends === 0;
   clearTimeout(watch);finish(pass?0:1,pass?'passed':'Unexpected state');
