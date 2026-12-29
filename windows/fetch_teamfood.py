@@ -12,9 +12,9 @@ else:
     from build import UPSTREAM_TEAMFOOD as DEST, download
 
 INSTALLER = (
-    'https://dl.google.com/release2/Google%20DeepMind/itg55duzoszpyu3m3u3v66l7w4_1.30.3/'
-    'GeminiSetup-teamfood-1.30.3_uncompressed.exe',
-    417431304, 'c266e0e0d3b373d664f92770fb80f9f672276ed43864129d3ff376d87b3e2ae7',
+    'https://dl.google.com/release2/Google%20DeepMind/awl2zjrp5hvdh27rgaxcqu6s6a_1.30.6/'
+    'GeminiSetup-teamfood-1.30.6_uncompressed.exe',
+    417478224, 'da16490b2ed14656c04875ba7d8a8f3807f37617be76fd21e09f1c55d3d49eb6',
 )
 
 

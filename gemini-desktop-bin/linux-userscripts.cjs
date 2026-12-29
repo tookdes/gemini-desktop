@@ -315,17 +315,22 @@ function parseScriptMetadata(source, filename, locale = 'en') {
   let defaultName = null;
   let defaultDescription = null;
   let target = 'all';
+  let documentStart = false;
 
   if (typeof source === 'string' && source) {
     const lines = source.split(/\r?\n/, METADATA_SCAN_LINES);
     for (const line of lines) {
-      const match = /^\s*\/\/\s*@(name|description|target)(?::([A-Za-z0-9_-]+))?\s+(.+?)\s*$/.exec(line);
+      const match = /^\s*\/\/\s*@(name|description|target|run-at)(?::([A-Za-z0-9_-]+))?\s+(.+?)\s*$/.exec(line);
       if (!match) continue;
       const key = match[1];
       const langRaw = match[2] || '';
       const value = match[3].trim();
       if (!value) continue;
 
+      if (key === 'run-at' && !langRaw) {
+        documentStart = value === 'document-start';
+        continue;
+      }
       if (key === 'target' && !langRaw) {
         const normalized = value.toLowerCase();
         target = VALID_TARGETS.has(normalized) ? normalized : 'all';
@@ -354,6 +359,7 @@ function parseScriptMetadata(source, filename, locale = 'en') {
     name: lookupLocalizedValue(names, defaultName, locale, filename),
     description: lookupLocalizedValue(descriptions, defaultDescription, locale, ''),
     target,
+    ...(documentStart ? {runAt: 'document-start'} : {}),
   };
 }
 
@@ -373,6 +379,9 @@ function buildScriptCode(script, surface, locale = 'en', pageLoad = false) {
   const __name = ${nameLit};
   const __surface = ${surfaceLit};
   const __locale = ${localeLit};
+  // The page may have cached the initial fetch function. Keep it through DOM
+  // readiness and unrelated settings changes, but retry a failed early load.
+  ${script.builtin && script.runAt === 'document-start' ? `if (['running', 'active'].includes(__reg?.loaded?.[__id]?.status)) return {ok: true, error: null};` : ''}
   if (__reg && typeof __reg.cleanupScript === 'function') {
     __reg.cleanupScript(__id);
   }
@@ -809,7 +818,7 @@ function createUserscriptsManager(deps = {}) {
     };
   }
 
-  function scanScriptsDir(dir, {builtin, enabledSet, disabledSet, includeSource, locale}) {
+  function scanScriptsDir(dir, {builtin, enabledSet, disabledSet, includeSource, locale, enabledOnly = false}) {
     let entries;
     try {
       entries = fs.readdirSync(dir, {withFileTypes: true});
@@ -823,6 +832,7 @@ function createUserscriptsManager(deps = {}) {
       if (filename.startsWith('.')) continue;
       if (!filename.endsWith('.js')) continue;
       if (path.basename(filename) !== filename) continue;
+      if (enabledOnly && !enabledSet.has(filename)) continue;
 
       const fullPath = path.join(dir, filename);
       let stat;
@@ -852,6 +862,8 @@ function createUserscriptsManager(deps = {}) {
         name: meta.name,
         description: meta.description,
         target: meta.target,
+        // Never run files from the user-writable custom directory during preload.
+        runAt: builtin && meta.runAt === 'document-start' ? 'document-start' : 'dom-ready',
         enabled,
         size: stat.size,
         mtimeMs: stat.mtimeMs,
@@ -884,6 +896,21 @@ function createUserscriptsManager(deps = {}) {
       locale,
     });
     return [...builtins, ...custom];
+  }
+
+  function getEarlyScriptsCode(wc, url) {
+    if (!wc || !isAllowedTargetUrl(url) || new URL(url).origin !== 'https://gemini.google.com' ||
+        isSafeMode() || crashGuard.paused) return '';
+    const cfg = getConfig();
+    if (!cfg.enabledBuiltins.length) return '';
+    const locale = resolveLocale();
+    const surface = detectSurface(url);
+    const scripts = scanScriptsDir(builtinUserscriptsDir(), {
+      builtin: true, enabledOnly: true, enabledSet: new Set(cfg.enabledBuiltins), includeSource: true, locale,
+    }).filter(s => s.runAt === 'document-start' && isScriptEligible(s, cfg) && (s.target === 'all' || s.target === surface));
+    if (!scripts.length) return '';
+    wcInjectedScripts.set(wc, {ids: scripts.map(s => s.id), at: Date.now()});
+    return [BOOTSTRAP_CODE, ...scripts.map(s => buildScriptCode(s, surface, locale, true))].join('\n;\n');
   }
 
   function listScripts(cfg = getConfig(), locale = resolveLocale()) {
@@ -1066,14 +1093,14 @@ function createUserscriptsManager(deps = {}) {
     }
     if (isStale()) return {ok: true, skipped: true, injected: 0};
 
-    const activeIdsJson = JSON.stringify(activeScripts.map(s => s.id || s.filename));
-    const cleanupCode = forceReload
+    const keepIds = activeScripts.filter(s => !forceReload || s.runAt === 'document-start').map(s => s.id || s.filename);
+    const cleanupCode = keepIds.length === 0
       ? '(() => { try { window.__geminiUserscripts?.cleanupAll?.(); } catch {} return true; })()'
       : `(() => {
   try {
     const reg = window.__geminiUserscripts;
     if (!reg || !reg.loaded) return true;
-    const keep = new Set(${activeIdsJson});
+    const keep = new Set(${JSON.stringify(keepIds)});
     for (const id of Object.keys(reg.loaded)) {
       if (!keep.has(id)) reg.cleanupScript(id);
     }
@@ -1432,6 +1459,7 @@ function createUserscriptsManager(deps = {}) {
     onStateChanged,
     configureCdp,
     getCdpInfo,
+    getEarlyScriptsCode,
     listScripts,
     getState,
     getLiveState,

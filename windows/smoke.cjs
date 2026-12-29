@@ -59,6 +59,9 @@ async function run(){
   if (result.config.includes('default-tasks-mode.js')) throw Error('Default Tasks must be opt-in');
   if (result.config.includes('focus-input-after-voice.js')) throw Error('Voice focus must be opt-in');
   if (result.config.includes('batch-delete-chats.js')) throw Error('Batch delete must be opt-in');
+  if (result.config.includes('task-thinking-level.js')) throw Error('Task thinking must be opt-in');
+  result.thinkingLevels = await require('./task-thinking.smoke.cjs')(js, until);
+  save();
   result.taskMode = await require('./task-mode.smoke.cjs')();
   save();
   result.batchDelete = await require('./batch-delete.smoke.cjs')();

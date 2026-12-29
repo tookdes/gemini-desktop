@@ -84,6 +84,8 @@ const scriptEngine=read('linux-userscripts.cjs')
   .replace('隨應用程式附帶的內建腳本，預設關閉，可依需求手動開啟。','全寬聊天與匯出預設開啟。自動允許預設關閉，只在信任任務時啟用（Ctrl+Alt+Y）。')
   .replace('Bundled scripts included with Gemini Desktop. Disabled by default; enable as needed.', 'Wide chat and export start enabled. Only enable Auto Allow for trusted tasks (Ctrl+Alt+Y).');
 write('linux-userscripts.cjs',scriptEngine);
+const early=fs.readFileSync(path.join(__dirname,'early-preload.js'),'utf8');
+for(const name of ['preload.js','minichat/minichat_preload.js']) write(name,read(name)+'\n'+early);
 const settings='settings/settings_preload.js';
 const methods={getUserscripts:'get-userscripts',setUserscriptsConfig:'set-userscripts-config',reloadUserscripts:'reload-userscripts',openUserscriptsFolder:'open-userscripts-folder',readUserscript:'read-userscript',openUserscriptFile:'open-userscript-file',deleteUserscript:'delete-userscript',getEnhancedStatus:'enhanced-status',getPolicy:'enhanced-policy',setPolicy:'enhanced-set-policy',getProxy:'enhanced-get-proxy',setProxy:'enhanced-set-proxy',testProxy:'enhanced-test-proxy',getDevices:'enhanced-devices',unregisterDevice:'enhanced-unregister-device',reregisterDevice:'enhanced-reregister-device',setEnhancedTasks:'enhanced-tasks',runInventory:'enhanced-inventory',attachFolderToChat:'enhanced-attach',copyLocalDraft:'enhanced-copy'};
 const api=Object.entries(methods).map(([name,channel])=>`${name}:arg=>t.ipcRenderer.invoke('settings:${channel}',arg)`).join(',');

@@ -939,6 +939,7 @@ test('bundled built-in scripts have valid metadata, i18n, and syntax', () => {
     assert.ok(filenames.includes('auto-scroll-bottom.js'));
     assert.ok(filenames.includes('perf-long-chat.js'));
     assert.equal(builtins.find(s => s.filename === 'default-tasks-mode.js')?.target, 'all');
+    assert.equal(builtins.find(s => s.filename === 'task-thinking-level.js')?.runAt, 'document-start');
     assert.equal(builtins.find(s => s.filename === 'batch-delete-chats.js')?.target, 'main');
     assert.equal(builtins.find(s => s.filename === 'focus-input-after-voice.js')?.target, 'all');
     assert.ok(filenames.includes('auto-allow-actions.js'));
@@ -964,6 +965,99 @@ test('bundled built-in scripts have valid metadata, i18n, and syntax', () => {
       assert.doesNotThrow(() => new vm.Script(wrapped), `${s.filename} wrapped code should compile`);
     }
   }
+});
+
+test('task thinking levels: early, per model/variant, preserves native choices and restores fetch', async t => {
+  const {env} = makeTempEnv(t);
+  const mgr = userscripts._createManagerForTests({env, builtinDir: path.join(__dirname, '..', 'userscripts')});
+  const wc = makeVmWebContents('https://gemini.google.com/u/1/app');
+  mgr.attachWebContents(wc);
+  const location = {href: wc.getURL()};
+  const endpoint = '/u/1/_/BardChatUi/data/batchexecute?rpcids=ESY5D%2CotAQ7b&rt=c';
+  const levels = [[1, '低'], [4, '中'], [2, '高']];
+  const entry = (id, surface, options, variant = null, locked = null) => {
+    const h = Array(17).fill(null);
+    h[1] = id; h[3] = variant; h[14] = locked;
+    if (surface === 1) { h[15] = 2; h[16] = '思考程度'; }
+    return [h, options, 1, [surface]];
+  };
+  const single = levels.slice(0, 1);
+  const untouched = [
+    entry(1, 2, levels.slice(1)), entry(1, 2, single, 'different'),
+    entry(1, 2, single, null, [1]), entry(3, 1, levels, null, [1]), entry(3, 2, single),
+    entry(4, 1, levels), entry(4, 1, levels), entry(4, 2, single), entry(5, 2, null),
+  ];
+  const frames = entries => {
+    const payload = Array(25).fill(null);
+    payload[24] = ['policy', entries];
+    return [['wrb.fr', 'otAQ7b', JSON.stringify(payload)]];
+  };
+  const catalog = frames([entry(1, 1, levels), entry(1, 2, single), entry(2, 1, levels, 'v'), entry(2, 2, null, 'v'), ...untouched]);
+  const chunk = data => {
+    const body = '\n' + JSON.stringify(data) + '\n';
+    return String(body.length) + body;
+  };
+  const prefix = ")]}'\n\n";
+  const first = prefix + chunk([['wrb.fr', 'ESY5D', '保留 😀']]);
+  const last = chunk([['di', 13]]);
+  const raw = first + chunk(catalog) + last;
+  let original, args;
+  const fetch = async (...request) => { args = request; return original; };
+  Object.assign(wc._ctx, {fetch, location, URL, Headers, Response});
+  assert.equal(mgr.getEarlyScriptsCode(wc, wc.getURL()), '');
+  const toggle = enabled => mgr.applyConfigPatch({toggleScript: {id: 'builtin:task-thinking-level.js', enabled}});
+  toggle(true);
+  const start = wc.executeJavaScript(mgr.getEarlyScriptsCode(wc, wc.getURL()));
+  const hook = wc._window.fetch;
+  assert.notEqual(hook, fetch, 'installed synchronously');
+  assert.equal((await start).ok, true);
+  await mgr.injectIntoWebContents(wc, {pageLoad: true, forceReload: false});
+  await mgr.reloadAll();
+  assert.equal(wc._window.fetch, hook, 'no duplicate wrapper after DOM ready or unrelated toggles');
+  const url = new URL(endpoint, location.href);
+  const init = {method: 'POST', body: 'unchanged'};
+  original = new Response(raw, {headers: {'content-length': '9999', 'content-encoding': 'gzip'}});
+  Object.defineProperty(original, 'url', {value: url.href});
+  const patched = await hook(url, init);
+  assert.equal(args[0], url);
+  assert.equal(args[1], init);
+  assert.equal(patched.url, url.href);
+  assert.equal(patched.headers.has('content-length'), false);
+  assert.equal(patched.headers.has('content-encoding'), false);
+  const text = await patched.text();
+  const mid = text.slice(first.length, -last.length);
+  const nl = mid.indexOf('\n');
+  assert.equal(Number(mid.slice(0, nl)), mid.length - nl);
+  const parsed = JSON.parse(mid.slice(nl));
+  assert.equal(text, first + chunk(parsed) + last);
+  const entries = JSON.parse(parsed[0][2])[24][1];
+  assert.deepEqual(entries[1][1], levels);
+  assert.deepEqual(entries[3][1], levels);
+  assert.deepEqual(entries[1][0].slice(15), [2, '思考程度']);
+  assert.equal(entries[1][2], 1);
+  assert.deepEqual(entries.slice(4), untouched);
+  original = new Response(prefix + JSON.stringify(catalog));
+  const plain = await hook({url: endpoint});
+  assert.deepEqual(JSON.parse(JSON.parse((await plain.text()).slice(prefix.length))[0][2])[24][1], entries);
+  for (const [input, body] of [
+    [endpoint, 'bad data'], [endpoint, raw + '13\nshort'], [endpoint, JSON.stringify(frames(untouched))],
+    [endpoint.replace('otAQ7b', 'other'), raw], ['https://example.com' + endpoint, raw],
+  ]) {
+    original = new Response(body);
+    assert.equal(await hook(input), original);
+  }
+  original = new Response(raw);
+  const pending = hook(endpoint);
+  toggle(false);
+  wc._window.__geminiUserscripts.cleanupAll();
+  assert.equal(await pending, original);
+  assert.equal(await hook(endpoint), original, 'cached references also stop patching');
+  assert.equal(wc._window.fetch, fetch);
+  assert.equal(mgr.getEarlyScriptsCode(wc, wc.getURL()), '');
+  toggle(true);
+  await wc.executeJavaScript(mgr.getEarlyScriptsCode(wc, wc.getURL()));
+  wc.emit('render-process-gone', {}, {reason: 'crashed'});
+  assert.equal(mgr.getEarlyScriptsCode(wc, wc.getURL()), '');
 });
 
 function createMiniDomStub() {

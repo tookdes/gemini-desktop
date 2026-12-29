@@ -10,15 +10,15 @@ from pathlib import Path
 def run(test, reports):
     # Test exactly the current runtime and resources, never an older smoke copy.
     shutil.copytree(OUT, test)
-    for name in ('smoke.cjs', 'task-mode.smoke.cjs', 'batch-delete.smoke.cjs'):
+    for name in ('smoke.cjs', 'task-mode.smoke.cjs', 'batch-delete.smoke.cjs', 'task-thinking.smoke.cjs'):
         shutil.copyfile(WIN / name, test / name)
     src = test / 'resources' / 'app' / 'src'
     main = src / 'main.js'
     build_info = (test / 'GEMINI_BUILD_INFO.txt').read_text(encoding='utf8', errors='replace')
     teamfood = 'teamfood' in build_info
     # No native account access or remote navigation during this isolated UI test.
-    pid_fn, conn_fn, spawn_fn = ('YL()', 'yM()', 'Yl()') if teamfood else ('Px()', 'Qx()', 'Dx()')
-    auth, start, status, request, stop = ('pE', 'ed', 'eE', 'CE', 'nd') if teamfood else ('VC', 'Sf', 'LC', 'XC', 'Xg')
+    pid_fn, conn_fn, spawn_fn = ('XL()', '_M()', 'Yl()') if teamfood else ('Px()', 'Qx()', 'Dx()')
+    auth, start, status, request, stop = ('gE', 'ed', 'tE', 'wE', 'nd') if teamfood else ('VC', 'Sf', 'LC', 'XC', 'Xg')
     probe = ('''
     module.exports.probe = async function() {
       if (%s()) return 'not-tested';
@@ -40,7 +40,7 @@ def run(test, reports):
     };
     ''' % (auth, start, spawn_fn, status, status, pid_fn, request, conn_fn, request, pid_fn, stop)).encode()
     source = main.read_bytes()
-    gate = b'function PQ(){if(he)return;' if teamfood else b'function y9(){if(me)return;'
+    gate = b'function kQ(){if(he)return;' if teamfood else b'function y9(){if(me)return;'
     assert source.count(gate) == 1, gate
     source = source.replace(gate, gate.split(b'{')[0] + b'{return;')
     main.write_bytes(b"require('../../../smoke.cjs');\n" + source + probe)

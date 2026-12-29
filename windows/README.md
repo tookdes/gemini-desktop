@@ -1,6 +1,6 @@
 # Gemini Enhanced · Windows x64 便携增强版
 
-基于 Google Gemini Windows 客户端（支持 Prod 1.27.4 与 Teamfood 1.30.3 基线）的本地非官方构建，使用 Electron 45.6.1 与本项目自带的 Windows 本地任务连接器（`EnhancedTasks.exe`）。不是 Google 官方发行版，不会自动更新，不覆盖官方程序，也不需要运行安装器。请勿单独复制可执行文件或将包含 Google 专有资源的整个目录公开再分发。
+基于 Google Gemini Windows 客户端（支持 Prod 1.27.4 与 Teamfood 1.30.6 基线）的本地非官方构建，使用 Electron 45.6.1 与本项目自带的 Windows 本地任务连接器（`EnhancedTasks.exe`）。不是 Google 官方发行版，不会自动更新，不覆盖官方程序，也不需要运行安装器。请勿单独复制可执行文件或将包含 Google 专有资源的整个目录公开再分发。
 
 ## 第一次运行
 
@@ -32,6 +32,7 @@
 - `Ctrl+Shift+T` 打开任务设置，`Ctrl+Shift+U` 打开脚本设置。快捷键只在应用内生效。
 - 首次启动默认开启「全宽聊天」、「导出对话」、「隐藏推荐开场白与 Chat 模式」、「长对话渲染加速」和「切换对话自动滚到底部」。升级时保留已有选择。
 - **多选会话并批量删除**（默认关闭）：在脚本页开启后，点侧边栏「多选会话」，点标题勾选或取消，按住 `Shift` 可连续选择。「全选已加载」不包含未加载的历史记录。点「删除已选」并核对标题，确认后脚本会逐条点击 Gemini 的删除菜单和确认按钮。删除不可恢复，「停止」不能撤回已提交的删除。
+- **任务模式思考程度**（默认关闭）：按 `Ctrl+Shift+U` 开启或关闭，再从托盘选择「重新加载」。切换不会自动刷新，以免打断正在进行的任务。开关对本客户端的账号共用，但每次只从当前账号同一模型、同一变体的对话配置中补齐任务档位。已提供多档、权限受限或没有对应配置的模型保持原样。显示选项不代表服务端一定采纳。
 - **默认使用任务模式**（默认关闭）：按 `Ctrl+Shift+U` 在脚本页开启，或在右键菜单「Gemini 脚本增强」中勾选。仅在主窗口或 Mini Chat 的空白新对话中尝试一次；已有对话、草稿、附件、生成中或无法安全识别按钮时跳过。仍可手动切回对话模式，与自动允许操作无关。
 - **导出对话**：导出前尝试加载更早的聊天记录。加载期间切换会话会中止操作。
 - **语音结束后自动聚焦输入框**（默认关闭）：支持主窗口和 Mini Chat，只聚焦，不自动发送。
@@ -44,7 +45,7 @@
 在仓库根目录运行：
 
 - 构建正式版（Prod 1.27.4）：`python -B windows/build.py`
-- 构建 Teamfood 版（Teamfood 1.30.3，必要时自动调用 `windows/fetch_teamfood.py`）：`python -B windows/build.py --teamfood`
+- 构建 Teamfood 版（Teamfood 1.30.6，必要时自动调用 `windows/fetch_teamfood.py`）：`python -B windows/build.py --teamfood`
 - 仅构建并测试 Go 连接器：`python -B windows/connector_build.py`
 - 运行单元测试：`node --test windows/*.test.cjs gemini-desktop-bin/*.test.cjs`、`python -B -m unittest discover -s windows`。可选的滚动布局测试需要 Playwright 和 Chromium。
 - 构建会把应用图标写入主程序，并逐个尺寸回读校验。可将包含 256×256 PNG 的多尺寸图标放在 `windows/gemini.ico`（本地文件，不随 Git 分发），同时覆盖窗口和托盘图标。未提供时使用对应渠道自带的图标。

@@ -17,6 +17,7 @@ const SILENT = {log() {}, warn() {}, error() {}};
 const BUILTIN_FILES = {
   'wide-chat.js': '// @name Full-Width Chat\n// @name:zh-CN 聊天界面全宽显示\nconsole.log("wide");\n',
   'export-chat.js': '// @name Export Conversation\n// @name:zh-CN 导出对话\nconsole.log("export");\n',
+  'task-thinking-level.js': '// @name Task Thinking Level\n// @run-at document-start\nwindow.early = true;\n',
   'focus-input-after-voice.js': '// @name Focus Input After Voice\n// @target all\n',
   'default-tasks-mode.js': '// @name Default to Tasks Mode\n// @target all\n',
   'batch-delete-chats.js': '// @name Multi-select Conversations\n// @name:zh-CN 多选会话并批量删除\n// @target main\n',
@@ -160,6 +161,41 @@ test('install seeds first-run config (full-width + export on, auto-allow off) in
   assert.deepEqual(manager2.getConfig().enabledBuiltins, ['auto-allow-actions.js']);
 });
 
+test('early scripts require an authorized main frame and an enabled builtin', async t => {
+  const env = makeEnv(t);
+  const fake = makeFakeElectron(t);
+  const ipc = fake.electron.ipcMain = new EventEmitter();
+  const manager = installWith(env, fake);
+  t.after(() => manager.uninstall());
+  const mainFrame = {url: 'https://gemini.google.com/u/1/app'};
+  const sender = {mainFrame};
+  const request = (senderFrame = mainFrame) => {
+    const event = {sender, senderFrame};
+    ipc.emit('enhanced:early-scripts', event, 'https://gemini.google.com/app');
+    return event.returnValue;
+  };
+  assert.equal(request(), '');
+  fs.mkdirSync(manager.userscriptsDir(), {recursive: true});
+  fs.writeFileSync(path.join(manager.userscriptsDir(), 'custom.js'), '// @run-at document-start\nwindow.custom = true;');
+  manager.applyConfigPatch({enabled: true});
+  await manager.setBuiltinEnabled('task-thinking-level.js', true);
+  assert.match(request(), /window\.early = true/);
+  assert.doesNotMatch(request(), /window\.custom = true/);
+  assert.equal(request({...mainFrame}), '');
+  assert.equal(request(null), '');
+  for (const url of ['https://accounts.google.com/', 'https://gemini.google.com:444/', 'about:blank']) {
+    mainFrame.url = url;
+    assert.equal(request(), '');
+  }
+  mainFrame.url = 'https://gemini.google.com/mini';
+  await manager.setSafeMode(true);
+  assert.equal(request(), '');
+  await manager.setSafeMode(false);
+  assert.match(request(), /window\.early = true/);
+  await manager.disableAllScripts();
+  assert.equal(request(), '');
+});
+
 test('config directory is independent from the Linux XDG default', t => {
   const env = makeEnv(t);
   const fake = makeFakeElectron(t);
@@ -187,6 +223,7 @@ test('buildContextMenuItems returns a Chinese submenu reflecting builtin state',
   assert.equal(byFile.get('export-chat.js'), true);
   assert.equal(byFile.get('auto-allow-actions.js'), false);
   assert.equal(byFile.get('default-tasks-mode.js'), false);
+  assert.equal(byFile.get('task-thinking-level.js'), false);
   assert.equal(byFile.get('focus-input-after-voice.js'), false);
   assert.equal(byFile.get('batch-delete-chats.js'), false);
 
@@ -215,6 +252,11 @@ test('buildContextMenuItems returns a Chinese submenu reflecting builtin state',
   assert.ok(labels.includes('打开开发者工具'));
   assert.ok(labels.includes('刷新页面'));
 
+  const thinking = submenu.find(i => i.label?.startsWith('任务模式思考程度'));
+  assert.equal(thinking.type, 'checkbox');
+  assert.equal(thinking.checked, false);
+  thinking.click({checked: true});
+  assert.ok(await waitFor(() => manager.getConfig().enabledBuiltins.includes('task-thinking-level.js')));
   const tasks = submenu.find(i => i.label === '默认使用任务模式');
   assert.equal(tasks.type, 'checkbox');
   assert.equal(tasks.checked, false);

@@ -53,6 +53,12 @@ const BUILTIN_SCRIPTS = [
     labels: {zh: '默认使用任务模式', en: 'Default to Tasks Mode'},
   },
   {
+    filename: 'task-thinking-level.js',
+    match: /task[-_]?thinking[-_]?level/i,
+    defaultEnabled: false,
+    labels: {zh: '任务模式思考程度（切换后刷新）', en: 'Task Thinking Level (reload after switching)'},
+  },
+  {
     filename: 'focus-input-after-voice.js',
     match: /focus[-_]?input[-_]?after[-_]?voice/i,
     defaultEnabled: false,
@@ -414,6 +420,22 @@ function install(electron, options = {}) {
   const seededFirstRun = seedFirstRunConfig(manager, fs, computeDefaultBuiltins(builtinDir, fs));
 
   manager.init(electronFacade);
+  // The model catalog may be fetched before dom-ready. Authorize the actual
+  // main frame, never a URL supplied by the renderer, and always answer sync IPC.
+  function onEarlyScripts(event) {
+    let code = '';
+    try {
+      const frame = event.senderFrame;
+      if (frame && frame === event.sender.mainFrame) {
+        code = manager.getEarlyScriptsCode(event.sender, frame.url);
+      }
+    } catch (err) {
+      logger?.warn?.('[enhance] early userscripts unavailable:', err?.message || err);
+    } finally {
+      event.returnValue = code;
+    }
+  }
+  electron.ipcMain?.on('enhanced:early-scripts', onEarlyScripts);
   // Must be decided before the first window is created so the CDP switch applies.
   try {
     manager.configureCdp(electronFacade);
@@ -654,6 +676,7 @@ function install(electron, options = {}) {
     isSessionSafeMode,
     shortcuts: shortcutController,
     uninstall() {
+      electron.ipcMain?.removeListener('enhanced:early-scripts', onEarlyScripts);
       try {
         shortcutController.dispose();
       } catch {}
