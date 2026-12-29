@@ -220,14 +220,15 @@ func newWindowsConnector(stateDir string, logger *log.Logger) (*windowsConnector
 	w.dispatcher.ComputerUse = w.computerUse.execute
 	w.dispatcher.DesktopMCP = &w.computerUse
 	w.sessions = NewSessionManager(SessionManagerConfig{
-		SensitiveTools: &w.computerUse,
-		Opener:         opener.Open,
-		DeviceID:       w.getDeviceID,
-		AuthState:      w.tokens.State,
-		AuthGen:        w.tokens.SetSeq,
-		OnAuthError:    w.tokens.MarkInvalid,
-		OnAuthErrorSeq: w.tokens.MarkInvalidIfSeq,
-		OnNeedToken:    w.tokens.RequestRefreshIfExpired,
+		SensitiveTools:      &w.computerUse,
+		DetachedIdleTimeout: 10 * time.Minute, // Tasks web completion can precede the last tool result.
+		Opener:              opener.Open,
+		DeviceID:            w.getDeviceID,
+		AuthState:           w.tokens.State,
+		AuthGen:             w.tokens.SetSeq,
+		OnAuthError:         w.tokens.MarkInvalid,
+		OnAuthErrorSeq:      w.tokens.MarkInvalidIfSeq,
+		OnNeedToken:         w.tokens.RequestRefreshIfExpired,
 		OnSessionEnd: func(chatID string) {
 			if w.dispatcher != nil && w.dispatcher.Commands != nil {
 				w.dispatcher.Commands.TerminateChat(chatID)

@@ -56,7 +56,10 @@ def assemble(tmp, local_go=None):
     out = tmp / 'internal'
     for part in ('proto', 'rpc'):
         shutil.copytree(SRC / part, out / part)
-    for name in ('connector/auth.go', 'connector/registrar.go', 'connector/session.go'):
+    # Run the shared, platform-neutral registration and stream tests on Windows too.
+    for name in ('connector/auth.go', 'connector/registrar.go', 'connector/session.go',
+                 'connector/registrar_status_test.go', 'connector/session_lifecycle_test.go',
+                 'connector/session_detached_test.go'):
         target = out / name
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(SRC / name, target)

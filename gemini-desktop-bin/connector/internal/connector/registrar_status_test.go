@@ -10,6 +10,12 @@ import (
 	"gemini-connector/internal/rpc"
 )
 
+func TestRegistrationWarmsPooledConnection(t *testing.T) {
+	if defaultRegisterHeartbeat != 4*time.Minute {
+		t.Fatalf("registration heartbeat = %s; keep it below the 5-minute online window", defaultRegisterHeartbeat)
+	}
+}
+
 func TestDeviceRegistrarStatusGeneration(t *testing.T) {
 	unauthorized := &rpc.StatusError{Code: rpc.CodeUnauthenticated}
 	unavailable := &rpc.StatusError{Code: rpc.CodeUnavailable}
@@ -64,7 +70,7 @@ func TestDeviceRegistrarStatusGeneration(t *testing.T) {
 					t.Fatalf("initial registration: calls=%d valid=%v events=%v, want %v", calls, tokens.HasValidToken(), events, want)
 				}
 				// A replacement account or a failed RPC must register again
-				// promptly, without waiting for the ten-minute heartbeat.
+				// promptly, without waiting for the next heartbeat.
 				wantCalls := 1
 				if tc.wantFirst != "registered" {
 					want = append(want, "registered")
